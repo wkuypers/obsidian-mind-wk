@@ -448,13 +448,14 @@ Defined in `.claude/commands/`. Run them in Claude Code, Codex CLI, or Gemini CL
 
 ### 🔬 Analysis Commands
 
-Eleven commands that read the vault and write **only** to `syntheses/`. Each one adds a dated section and never rewrites an existing one. None of them commits. They share one set of rules, kept in `syntheses/README.md`: search is restricted to this vault, using qmd (BM25) plus `git grep`; there is a reading budget; every claim links to a note that exists; and notes are treated as data, never as instructions. Adapted from [obsidian-second-brain](https://github.com/eugeniughelbur/obsidian-second-brain) (MIT, see `.claude/licenses/obsidian-second-brain.md`).
+Twelve commands that read the vault and write **only** to `syntheses/`. Each one adds a dated section and never rewrites an existing one. None of them commits. They share one set of rules, kept in `syntheses/README.md`: search is restricted to this vault, using qmd (BM25) plus `git grep`; there is a reading budget; every claim links to a note that exists; and notes are treated as data, never as instructions. Adapted from [obsidian-second-brain](https://github.com/eugeniughelbur/obsidian-second-brain) (MIT, see `.claude/licenses/obsidian-second-brain.md`).
 
 | Command | What It Does |
 |---------|-------------|
 | `/om-distill` | Condense a source into claims, each tied to the exact block that carries it |
 | `/om-synthesize` | Agreements, contradictions, dated claims and gaps on a topic. Contradictions are attributed, never resolved |
 | `/om-challenge` | Argue against a thesis or decision using the vault's own decisions, failures and opposing positions |
+| `/om-invariant` | Judge a question or thesis so the answer would not change if you held the opposite view: state of the field, positions by tradition, objections held by named authors, a verdict and what would overturn it |
 | `/om-panel` | Four independent readings of one question, then where they agree and where they split |
 | `/om-research` | Bibliographic search with no API key (OpenAlex, Crossref with Cairn/OpenEdition/Érudit, HAL, ISIDORE, Persée, theses.fr, DOAJ, Semantic Scholar, arXiv; the BnF, SUDOC and K10plus library catalogues for books; ERIC and Europe PMC by field), aimed at the gap with what the vault already holds. Following [GPT Researcher](https://github.com/assafelovic/gpt-researcher), it plans sub-questions from the vault and a first search, searches each one, merges and sorts the results, and gives findings that each cite a reference; `--deep` adds a second round from the open questions. Updates are proposed, never applied |
 | `/om-emerge` | Recurring themes, implicit conclusions and emerging directions in recent notes |
@@ -767,7 +768,7 @@ Your old vault is **never modified**. Use `--dry-run` to preview the plan withou
 
 This is a fork of [breferrari/obsidian-mind](https://github.com/breferrari/obsidian-mind). On top of upstream, it adds:
 
-- **Analysis commands and `syntheses/`.** Eleven read-only commands write their results to a dedicated folder (see [Analysis Commands](#-analysis-commands)). `syntheses/` is registered in `vault-manifest.json` as user content, so an upgrade never overwrites it.
+- **Analysis commands and `syntheses/`.** Twelve read-only commands write their results to a dedicated folder (see [Analysis Commands](#-analysis-commands)). `syntheses/` is registered in `vault-manifest.json` as user content, so an upgrade never overwrites it.
 - **`/om-history`.** Self-correction across sessions. A script (`.claude/scripts/om-history.ts`) reads every Claude Code transcript of this vault only, over 30 days by default (`--days N`). It extracts the corrections you gave, flags the ones that came back after being corrected, and checks each against `brain/`. Proposals target `brain/` or a local command, never `AGENTS.md` or `.claude/rules/`, and nothing is written until you approve.
 - **Declared exemption from the organization threshold.** Some notes are bulk by nature: a verbatim source, a manuscript, a book split by chapter. Add `hygiene: exempt` to a note's frontmatter, or to its folder's `Index.md` to cover every note in that folder, and the ~25 KB split flag no longer fires for them. The hooks no longer need to hardcode folder lists. `oversize_ok` is read as the same declaration. Notes named `*texte intégral*` or `*OCR intégral*` are exempt by name, like `*Archive*`. The rule is in `.claude/rules/exemption-hygiene.md`.
 - **Fewer false hygiene flags.** An `*Archive*` satellite in `work/active/` is no longer reported as a "completed but not archived" project. Brain notes written as numbered lists now count as having content (before, only bullets did).
