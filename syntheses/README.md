@@ -6,7 +6,7 @@ tags: [synthesis, readme]
 
 # syntheses/
 
-The output folder of the twelve analysis commands: `/om-distill`, `/om-synthesize`, `/om-challenge`, `/om-invariant`, `/om-panel`, `/om-research`, `/om-emerge`, `/om-connect`, `/om-discover`, `/om-brainstorm`, `/om-contradictions`, `/om-retrieval-eval`. They read the vault and write here, and nowhere else. Every command reads this file first and follows it; a command's own steps add to these rules, never loosen them.
+The output folder of the thirteen analysis commands: `/om-distill`, `/om-synthesize`, `/om-challenge`, `/om-invariant`, `/om-lit-audit`, `/om-panel`, `/om-research`, `/om-emerge`, `/om-connect`, `/om-discover`, `/om-brainstorm`, `/om-contradictions`, `/om-retrieval-eval`. They read the vault and write here, and nowhere else. Every command reads this file first and follows it; a command's own steps add to these rules, never loosen them.
 
 ## 1. Scope: this vault, and only what git sees
 
