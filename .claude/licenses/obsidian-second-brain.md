@@ -1,6 +1,6 @@
 # obsidian-second-brain — license
 
-The analysis commands `om-distill`, `om-synthesize`, `om-challenge`, `om-panel`, `om-research`, `om-emerge`, `om-connect`, `om-discover`, `om-brainstorm`, `om-contradictions` and `om-retrieval-eval` adapt commands of obsidian-second-brain (https://github.com/eugeniughelbur/obsidian-second-brain, commit f79c64f3f03ee25ec1660c8a30ebe7f4f8e044ff, 2026-10-28), and `om-checkin` adapts its `/obsidian-checkin` command from the same commit. Its license follows, verbatim.
+The analysis commands `om-distill`, `om-synthesize`, `om-challenge`, `om-panel`, `om-research`, `om-emerge`, `om-connect`, `om-discover`, `om-brainstorm`, `om-contradictions` and `om-retrieval-eval` adapt commands of obsidian-second-brain (https://github.com/eugeniughelbur/obsidian-second-brain, commit f79c64f3f03ee25ec1660c8a30ebe7f4f8e044ff, 2026-10-28), and `om-checkin` adapts its `/obsidian-checkin` command from the same commit. `om-freshness` and `.claude/scripts/lib/stale-stamps.ts` adapt the refresh loop and FRESH-2 rule of its freshness policy (`references/freshness-policy.md`, `scripts/freshness_lint.py`, commit 65e5233c8365802edc1b7ac8098093b2dfc4a2f5, 2026-12-20). Its license follows, verbatim.
 
 ```
 MIT License

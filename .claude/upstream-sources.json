@@ -97,6 +97,13 @@
             "commands/obsidian-checkin.md",
             "scripts/checkin.py"
           ]
+        },
+        {
+          "local": ".claude/commands/om-freshness.md",
+          "upstream": [
+            "references/freshness-policy.md",
+            "scripts/freshness_lint.py"
+          ]
         }
       ],
       "context": [

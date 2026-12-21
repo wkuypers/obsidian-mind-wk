@@ -53,6 +53,7 @@ Custom slash commands, subagents, and reusable workflows. Defined in `.claude/co
 |---------|---------|
 | `/om-correct` | Sweep a corrected fact through the vault — semantic + literal search, applies at the single source, replaces restatements with links, preserves notes recording what was believed at the time. The acting half of Write-Correctness Law 2 |
 | `/om-checkin` | Ask whether old person, team and active-work notes still hold: up to three notes, one to three facts each. "Same" stamps `last-checked`, news goes through `/om-correct`. Adapted from [obsidian-second-brain](https://github.com/eugeniughelbur/obsidian-second-brain) (MIT) |
+| `/om-freshness` | List `as of` stamps that aged past the window in living notes, and stamps that are not real dates, then ask per stamp: re-observe, link to the source, or retire into a dated note. Applies only what the owner answers; never deletes, never commits |
 | `/om-vault-audit` | Deep structural audit — indexes, frontmatter, links, Bases, folder placement, stale context |
 | `/om-vault-upgrade` | Upgrade this vault through ShardMind, keeping local improvements and listing them as upstream candidates; or import content from an existing vault — detects version, classifies notes, transforms frontmatter, rebuilds indexes |
 | `/om-project-archive` | Move completed project from `work/active/` to `work/archive/YYYY/`, update all indexes — moves whole `active/<Topic>/` clusters intact |
