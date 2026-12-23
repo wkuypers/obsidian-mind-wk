@@ -23,6 +23,15 @@ export function pickQmdEntry(
 export function isRunnableQmdEntry(entry: string): boolean;
 
 /**
+ * Where npm keeps global packages, without spawning npm, in the five cheap
+ * exact cases lib/qmd.ts's npmGlobalRoot lists. Null means "ask npm", not
+ * "no global npm".
+ */
+export function npmGlobalRoot(at?: import("./lib/qmd.ts").NpmLocation): string | null;
+/** qmd's entry under npm's global root: a worked-out root is the answer; npm is asked only without one. */
+export function globalQmdEntry(computed?: string | null, askNpm?: () => string | null): string | null;
+
+/**
  * Resolve the vault root directory from a `file://` URL and optional env.
  * The env argument is read for `CLAUDE_PROJECT_DIR` (Claude Code's
  * project-dir signal); when absent, the root is computed from the URL.

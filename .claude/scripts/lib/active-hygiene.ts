@@ -148,6 +148,11 @@ export type ActiveHygieneReport = {
 	 * wrong, in RETIRED_INSTRUCTION_FILES order (see LEFTOVER_HARM).
 	 */
 	readonly leftoverInstructionFiles: readonly string[];
+	/**
+	 * .gemini/settings.json exists beside AGENTS.md but Gemini cannot load it,
+	 * so Gemini refuses to start (#374). Such a file retires nothing.
+	 */
+	readonly geminiSettingsBroken: boolean;
 	/** AGENTS.md's size once it reaches AGENTS_MD_FLAG_BYTES, else null. `sizeKb`, so a report's identity ignores it (#252). */
 	readonly agentsMd: { readonly sizeKb: number } | null;
 };
@@ -775,7 +780,7 @@ export function scanActiveHygiene(
 		openLoops: findOpenLoops(root, nowMs, openLoopConfig),
 		inboxPressure: findInboxPressure(root, nowMs),
 		memoryInbox: findMemoryInbox(root, memoryRoot, nowMs),
-		leftoverInstructionFiles: findLeftoverInstructionFiles(root),
+		...instructionFileFindings(root),
 		agentsMd: agentsMdPastFlag(root),
 	};
 }
@@ -827,39 +832,98 @@ function agentsMdPastFlag(root: string): { sizeKb: number } | null {
  * AGENTS.md: before that, Gemini still reads GEMINI.md, and deleting it would
  * cut Gemini off.
  */
-function findLeftoverInstructionFiles(root: string): string[] {
-	if (!existsSync(join(root, INSTRUCTION_FILE))) return [];
-	return RETIRED_INSTRUCTION_FILES.filter(
-		(f) => existsSync(join(root, f)) && (f !== GEMINI_MD || geminiReadsAgentsMd(root)),
-	);
-}
-
-/** Whether .gemini/settings.json lists AGENTS.md in context.fileName. */
-function geminiReadsAgentsMd(root: string): boolean {
-	const names = geminiContextFiles(root);
-	return names.includes(INSTRUCTION_FILE) && !names.includes(GEMINI_MD);
+function instructionFileFindings(root: string): Pick<ActiveHygieneReport, "leftoverInstructionFiles" | "geminiSettingsBroken"> {
+	if (!existsSync(join(root, INSTRUCTION_FILE))) return { leftoverInstructionFiles: [], geminiSettingsBroken: false };
+	// Read once, so the broken flag and the GEMINI.md verdict come from one parse.
+	const gemini = geminiContextFiles(root);
+	const readsAgentsMd = gemini !== "broken" && gemini.includes(INSTRUCTION_FILE) && !gemini.includes(GEMINI_MD);
+	return {
+		leftoverInstructionFiles: RETIRED_INSTRUCTION_FILES.filter(
+			(f) => existsSync(join(root, f)) && (f !== GEMINI_MD || readsAgentsMd),
+		),
+		geminiSettingsBroken: gemini === "broken",
+	};
 }
 
 /**
- * The context files .gemini/settings.json names (context.fileName, a string
- * or a list), or [] when there is none. Gemini accepts comments and a BOM in
- * that file, so a strict JSON.parse is tried first and a narrow read of the
- * fileName value second.
+ * The context files .gemini/settings.json names, as Gemini loads it: the
+ * top-level context.fileName, else the v1 contextFileName, a string or a list;
+ * [] when there is no file, and "broken" when Gemini cannot load it. Gemini
+ * reads the file as plain utf-8 and runs JSON.parse(stripJsonComments(text)),
+ * and a failure, or a value that is not an object, is fatal: the CLI does not
+ * start (gemini-cli packages/cli/src/config/settings.ts, strip-json-comments
+ * 3.1.1, as of 51617c1, #374). So comments are fine, and a BOM or a trailing
+ * comma is not.
  */
-function geminiContextFiles(root: string): string[] {
+function geminiContextFiles(root: string): string[] | "broken" {
 	let text: string;
 	try {
-		text = readFileSync(join(root, GEMINI_SETTINGS), "utf8").replace(/^\uFEFF/, "");
+		text = readFileSync(join(root, GEMINI_SETTINGS), "utf8");
 	} catch {
 		return [];
 	}
+	let settings: unknown;
 	try {
-		const names = (JSON.parse(text) as { context?: { fileName?: unknown } }).context?.fileName;
-		return (Array.isArray(names) ? names : [names]).filter((n): n is string => typeof n === "string");
+		settings = JSON.parse(stripJsonComments(text));
 	} catch {
-		const value = /"fileName"\s*:\s*(\[[^\]]*\]|"[^"]*")/.exec(text)?.[1] ?? "";
-		return [...value.matchAll(/"([^"]*)"/g)].map((m) => m[1]!);
+		return "broken";
 	}
+	if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return "broken";
+	const { context, contextFileName } = settings as { context?: { fileName?: unknown }; contextFileName?: unknown };
+	const names = (context !== null && typeof context === "object" ? context.fileName : undefined) ?? contextFileName;
+	return (Array.isArray(names) ? names : [names]).filter((n): n is string => typeof n === "string");
+}
+
+/**
+ * strip-json-comments 3.1.1 with its default `whitespace: true`, the version
+ * gemini-cli pins, ported as its one-pass scan so the output matches
+ * character for character (#380): a line comment to the end of its line and
+ * a block comment become spaces (line breaks kept), a quote not escaped by an
+ * odd run of backslashes toggles a string, an unterminated string runs to the
+ * end, and so does an unterminated block comment.
+ */
+export function stripJsonComments(text: string): string {
+	const blank = (from: number, to?: number): string => text.slice(from, to).replace(/\S/g, " ");
+	const escaped = (quote: number): boolean => {
+		let run = 0;
+		for (let i = quote - 1; text[i] === "\\"; i--) run++;
+		return run % 2 === 1;
+	};
+	let inString = false;
+	let comment: "line" | "block" | null = null;
+	let offset = 0;
+	let out = "";
+	for (let i = 0; i < text.length; i++) {
+		const pair = text.slice(i, i + 2);
+		if (comment === null && text[i] === '"' && !escaped(i)) inString = !inString;
+		if (inString) continue;
+		if (comment === null && pair === "//") {
+			out += text.slice(offset, i);
+			offset = i;
+			comment = "line";
+			i++;
+		} else if (comment === "line" && pair === "\r\n") {
+			i++;
+			comment = null;
+			out += blank(offset, i);
+			offset = i;
+		} else if (comment === "line" && text[i] === "\n") {
+			comment = null;
+			out += blank(offset, i);
+			offset = i;
+		} else if (comment === null && pair === "/*") {
+			out += text.slice(offset, i);
+			offset = i;
+			comment = "block";
+			i++;
+		} else if (comment === "block" && pair === "*/") {
+			i++;
+			comment = null;
+			out += blank(offset, i + 1);
+			offset = i + 1;
+		}
+	}
+	return out + (comment === null ? text.slice(offset) : blank(offset));
 }
 
 /** What each retired file does wrong while it stays, and what to do about it. */
@@ -882,7 +946,8 @@ function capped<T>(items: readonly T[]): { readonly shown: readonly T[]; readonl
 	return { shown: items.slice(0, HYGIENE_LIST_CAP), more: rest > 0 ? `… and ${rest} more` : null };
 }
 
-function listCapped<T>(items: readonly T[], render: (item: T) => string): string[] {
+/** One rendered line per item, capped. */
+export function listCapped<T>(items: readonly T[], render: (item: T) => string): string[] {
 	const { shown, more } = capped(items);
 	return more === null ? shown.map(render) : [...shown.map(render), `   - ${more}`];
 }
@@ -906,13 +971,15 @@ const claims = {
 	inbox: (n: number) => `${n} raw export(s) sitting in work/meetings/ for ${INBOX_PRESSURE_DAYS}+ days`,
 	memoryInbox: (n: number) => `${n} cross-repo memory capture(s) awaiting review`,
 	leftover: (file: string) => `${file} present beside AGENTS.md`,
+	geminiSettings: () => `${GEMINI_SETTINGS} doesn't parse`,
 	agentsMd: (sizeKb: number) => `AGENTS.md is ${sizeKb}KB`,
 };
 
 /** The claim of every finding in `report`, in the order the formatter lists them. */
 export function hygieneClaims(report: ActiveHygieneReport): string[] {
-	const { completedInActive, ungroupedClusters, oversizedNotes, openLoops, inboxPressure, memoryInbox, leftoverInstructionFiles, agentsMd } = report;
+	const { completedInActive, ungroupedClusters, oversizedNotes, openLoops, inboxPressure, memoryInbox, leftoverInstructionFiles, geminiSettingsBroken, agentsMd } = report;
 	const out: string[] = [];
+	if (geminiSettingsBroken) out.push(claims.geminiSettings());
 	for (const file of leftoverInstructionFiles) out.push(claims.leftover(file));
 	if (agentsMd !== null) out.push(claims.agentsMd(agentsMd.sizeKb));
 	if (completedInActive.length > 0) out.push(claims.completed(completedInActive.length));
@@ -937,6 +1004,7 @@ export function formatActiveHygiene(report: ActiveHygieneReport): string[] {
 		inboxPressure,
 		memoryInbox,
 		leftoverInstructionFiles,
+		geminiSettingsBroken,
 		agentsMd,
 	} = report;
 	if (
@@ -947,6 +1015,7 @@ export function formatActiveHygiene(report: ActiveHygieneReport): string[] {
 		inboxPressure === null &&
 		memoryInbox === null &&
 		leftoverInstructionFiles.length === 0 &&
+		!geminiSettingsBroken &&
 		agentsMd === null
 	) {
 		return [];
@@ -955,6 +1024,11 @@ export function formatActiveHygiene(report: ActiveHygieneReport): string[] {
 
 	// First: until they are gone, an agent reads none of the rest of the
 	// conventions this vault ships in AGENTS.md, or loses what the user added.
+	if (geminiSettingsBroken) {
+		lines.push(
+			`⚠️  ${claims.geminiSettings()} — Gemini refuses to start until it does: a BOM, a trailing comma or a syntax error is fatal there, though comments are fine. Fix the file, and keep GEMINI.md until it parses and points Gemini at AGENTS.md.`,
+		);
+	}
 	for (const file of leftoverInstructionFiles) {
 		if (lines.length > 0) lines.push("");
 		const harm = LEFTOVER_HARM[file] ?? "it is a retired instruction file; move anything you added there to AGENTS.md and delete it.";

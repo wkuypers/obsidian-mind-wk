@@ -14,11 +14,13 @@
  * delegates platform-specific spawn shape to `lib/qmd.ts`.
  */
 
-import { spawn } from "node:child_process";
-import { rmSync, statSync, writeFileSync } from "node:fs";
-import { resolve as resolvePath } from "node:path";
-import { buildQmdCommand, resolveQmdEntry } from "./qmd.ts";
+import { existsSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve as resolvePath } from "node:path";
+import { buildQmdCommand, REFRESH_SWITCH, refreshDisabled, resolveQmdEntry, spawnDetachedQmd } from "./qmd.ts";
+import { envPath } from "./env-path.ts";
 import { debug } from "./hook-io.ts";
+import { isInsideVault } from "./project-dir.ts";
 import { qmdArgsWithIndex } from "./session-start.ts";
 
 /**
@@ -33,6 +35,17 @@ const SKIP_SEGMENTS: readonly string[] = [
 	"/.obsidian/",
 	"/node_modules/",
 ];
+
+/**
+ * Where the debounce sentinel lives: QMD_REFRESH_SENTINEL when set (tests point
+ * it at a temp file so parallel workers don't race on the shared one), else
+ * beside the hook scripts. Empty counts as unset (lib/env-path.ts, #360).
+ * Absolute, against this hook's cwd: the worker it is handed to runs from
+ * another (#404).
+ */
+export function sentinelPathFrom(env: Readonly<Record<string, string | undefined>>, scriptDir: string): string {
+	return resolvePath(envPath(env, "QMD_REFRESH_SENTINEL", join(scriptDir, ".qmd-refresh-sentinel")));
+}
 
 /**
  * Return true if a Write/Edit to `filePath` should trigger a QMD refresh.
@@ -57,6 +70,18 @@ export function shouldRefreshForPath(filePath: unknown): boolean {
 	if (!filePath.toLowerCase().endsWith(".md")) return false;
 	const normalized = "/" + filePath.replaceAll("\\", "/");
 	return !SKIP_SEGMENTS.some((seg) => normalized.includes(seg));
+}
+
+/**
+ * Whether a write to `filePath` should refresh this vault's index (#366): a
+ * note `shouldRefreshForPath` accepts, inside `vaultRoot` (forward slashes, no
+ * trailing slash). A note outside the vault can't change the index, so it
+ * starts no worker. The check is boundary-safe, like validate-write's skip
+ * ladder: "/vault" does not contain "/vaulting/…". In-vault paths that ladder
+ * skips (templates, root docs) still refresh: they are indexed all the same.
+ */
+export function refreshesVaultIndex(filePath: unknown, vaultRoot: string, platform: string = process.platform): boolean {
+	return shouldRefreshForPath(filePath) && isInsideVault(filePath as string, vaultRoot, platform);
 }
 
 /**
@@ -276,37 +301,26 @@ function touchSentinel(sentinelPath: string): void {
 	}
 }
 
+// The switch lives in lib/qmd.ts beside the detached qmd spawn it guards
+// (#347); re-exported here, where #338 defined it, so its importers hold.
+export { REFRESH_SWITCH, refreshDisabled } from "./qmd.ts";
+
 /**
- * Spawn the detached worker. `stdio: 'ignore'` + `.unref()` + `detached`
- * survive parent exit without leaving file descriptors open, and
- * `windowsHide: true` suppresses the transient console window that a
- * naked `spawn` creates on Windows. Errors are logged under HOOK_DEBUG
- * only — production is silent per the hook protocol.
+ * The detached worker's cwd: the OS temp folder, so a worker that lasts
+ * minutes never holds the vault open (lib/qmd-cwd.ts, #404), or the hook's
+ * own when there is none. The worker finds the vault from its own path.
  */
-function spawnDetachedWorker(
-	workerPath: string,
-	logPrefix: string,
-	workerArgs: readonly string[] = [],
-): void {
-	const child = spawn(
-		process.execPath,
-		[
-			"--disable-warning=ExperimentalWarning",
-			"--experimental-strip-types",
-			workerPath,
-			...workerArgs,
-		],
-		{
-			detached: true,
-			stdio: "ignore",
-			windowsHide: true,
-			cwd: process.cwd(),
-		},
-	);
-	child.on("error", (err) => {
-		debug(`${logPrefix}: worker spawn error: ${err.message}`);
-	});
-	child.unref();
+export function workerCwd(temp: string = tmpdir()): string {
+	return existsSync(temp) ? temp : process.cwd();
+}
+
+/**
+ * Spawn the detached worker through the one detached spawner
+ * (`spawnDetachedQmd`, lib/qmd.ts). Exported for its spawning test.
+ */
+export function spawnDetachedWorker(workerPath: string, logPrefix: string, workerArgs: readonly string[] = []): void {
+	const args = ["--disable-warning=ExperimentalWarning", "--experimental-strip-types", workerPath, ...workerArgs];
+	spawnDetachedQmd({ cmd: process.execPath, args, shell: false }, logPrefix, workerCwd());
 }
 
 /**
@@ -348,9 +362,14 @@ export function triggerDebouncedRefresh(opts: {
 		debug(`${opts.logPrefix}: qmd not resolvable; skipping`);
 		return;
 	}
+	// VAULT_QMD_REFRESH=off (set by the test runner) stops the detached worker
+	// and nothing else: the decision and its sentinel and pending stamps run
+	// as usual, so the trigger's observable behaviour is unchanged (#337).
 	const spawnWorker =
 		opts.spawnWorker ??
-		((path: string, args: readonly string[]) => spawnDetachedWorker(path, opts.logPrefix, args));
+		(refreshDisabled()
+			? () => debug(`${opts.logPrefix}: refresh off (${REFRESH_SWITCH}=off); no worker spawned`)
+			: (path: string, args: readonly string[]) => spawnDetachedWorker(path, opts.logPrefix, args));
 
 	if (plan === "now") {
 		touchSentinel(opts.sentinelPath);

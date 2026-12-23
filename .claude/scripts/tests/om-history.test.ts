@@ -22,7 +22,7 @@ import {
 	transcriptDirs,
 	vaultRootOf,
 } from "../lib/om-history.ts";
-import { projectSlug } from "../tidy-fix.ts";
+import { projectSlug } from "../lib/memory-refresh.ts";
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "..", "om-history.ts");
 

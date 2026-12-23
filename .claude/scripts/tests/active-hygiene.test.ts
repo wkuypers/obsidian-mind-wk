@@ -35,6 +35,7 @@ import {
 	parseMemoryRoot,
 	parseOpenLoopConfig,
 	scanActiveHygiene,
+	stripJsonComments,
 	walkMarkdown,
 } from "../lib/active-hygiene.ts";
 
@@ -434,6 +435,7 @@ describe("scanActiveHygiene — detectors", () => {
 			inboxPressure: null,
 			memoryInbox: { count: 4, oldestDays: 2, namedOnly: 0 },
 			leftoverInstructionFiles: [],
+			geminiSettingsBroken: false,
 			agentsMd: null,
 		});
 		const text = lines.join("\n");
@@ -456,6 +458,7 @@ describe("scanActiveHygiene — detectors", () => {
 				inboxPressure: null,
 				memoryInbox: null,
 				leftoverInstructionFiles: [],
+				geminiSettingsBroken: false,
 				agentsMd: null,
 			});
 		const atCap = report(HYGIENE_LIST_CAP);
@@ -606,6 +609,7 @@ describe("formatActiveHygiene", () => {
 			inboxPressure: null,
 			memoryInbox: null,
 			leftoverInstructionFiles: [],
+			geminiSettingsBroken: false,
 			agentsMd: null,
 		});
 		const text = lines.join("\n");
@@ -711,14 +715,84 @@ describe("leftover CLAUDE.md beside AGENTS.md (#321)", () => {
 		});
 	});
 
-	test("Gemini settings with comments or a BOM, which Gemini accepts, are still read", () => {
+	// As Gemini loads its settings (geminiContextFiles cites the source): comments
+	// are fine and count as whitespace; a BOM or a trailing comma is fatal (#374).
+	const rawSettings = (root: string, text: string): void => {
+		mkdirSync(join(root, ".gemini"), { recursive: true });
+		writeFileSync(join(root, ".gemini/settings.json"), text);
+	};
+	const scanWith = (text: string) => {
+		let report: ReturnType<typeof scanActiveHygiene> | undefined;
 		withFiles(["AGENTS.md", "GEMINI.md"], (root) => {
-			mkdirSync(join(root, ".gemini"), { recursive: true });
-			writeFileSync(
-				join(root, ".gemini/settings.json"),
-				'﻿{\n  // where Gemini looks\n  "context": { "fileName": ["AGENTS.md"] },\n  /* hooks */ "hooks": {}\n}\n',
-			);
-			assert.deepEqual(scanActiveHygiene(root, NOW, DEFAULTS).leftoverInstructionFiles, ["GEMINI.md"]);
+			rawSettings(root, text);
+			report = scanActiveHygiene(root, NOW, DEFAULTS);
+		});
+		return report!;
+	};
+
+	test("Gemini settings with comments and CRLF, which Gemini accepts, are still read", () => {
+		const report = scanWith('{\r\n  // where Gemini looks\r\n  "context": { "fileName": ["AGENTS.md"] },\r\n  /* hooks */ "hooks": {}\r\n}\r\n');
+		assert.deepEqual(report.leftoverInstructionFiles, ["GEMINI.md"]);
+		assert.equal(report.geminiSettingsBroken, false);
+	});
+
+	for (const [name, text] of [
+		["a BOM", '﻿{ "context": { "fileName": "AGENTS.md" } }'],
+		["a missing brace", '{ "context": { "fileName": "AGENTS.md" }'],
+		["a trailing comma", '{ "context": { "fileName": "AGENTS.md", }, }'],
+		["a comment inside a token, which is whitespace", '{ "debug": tr/**/ue, "context": { "fileName": "AGENTS.md" } }'],
+		["an unterminated block comment swallowing the closing brace", '{ "context": { "fileName": "AGENTS.md" } /* never closed'],
+		["a JSON value that is not an object", '["AGENTS.md"]'],
+	] as const) {
+		test(`settings Gemini cannot load (${name}) name nothing, and are reported as broken`, () => {
+			const report = scanWith(text);
+			assert.deepEqual(report.leftoverInstructionFiles, [], "GEMINI.md is not retired by a file Gemini never applies");
+			assert.equal(report.geminiSettingsBroken, true);
+		});
+	}
+
+	test("a broken settings file says to fix it and keep GEMINI.md, never to delete GEMINI.md", () => {
+		const text = formatActiveHygiene(scanWith('{ "context": { "fileName": "AGENTS.md", } }')).join("\n");
+		assert.match(text, /\.gemini\/settings\.json doesn't parse — Gemini refuses to start until it does/);
+		assert.match(text, /keep GEMINI\.md/);
+		assert.doesNotMatch(text, /delete it/);
+	});
+
+	test("an unterminated block comment after a complete object still parses", () => {
+		const report = scanWith('{ "context": { "fileName": "AGENTS.md" } } /* never closed');
+		assert.deepEqual(report.leftoverInstructionFiles, ["GEMINI.md"]);
+	});
+
+	test("a commented-out fileName doesn't count, and a // inside a string is no comment", () => {
+		assert.deepEqual(
+			scanWith('{\n  // was: "fileName": "AGENTS.md"\n  /* "context": { "fileName": ["AGENTS.md"] } */\n  "context": { "fileName": "GEMINI.md" }\n}\n').leftoverInstructionFiles,
+			[],
+		);
+		assert.deepEqual(
+			scanWith('{ "$schema": "https://example.com/s.json", "context": { "fileName": "AGENTS.md" } }').leftoverInstructionFiles,
+			["GEMINI.md"],
+		);
+		// An escaped quote doesn't end the string, so the // after it is still inside it.
+		assert.deepEqual(
+			scanWith(String.raw`{ "note": "a 12\" ruler // not a comment", "context": { "fileName": "AGENTS.md" } }`).leftoverInstructionFiles,
+			["GEMINI.md"],
+		);
+	});
+
+	test("only the top-level context counts, and the v1 contextFileName where context.fileName is absent", () => {
+		assert.deepEqual(scanWith('{ "mcpServers": { "x": { "context": { "fileName": "AGENTS.md" } } } }').leftoverInstructionFiles, []);
+		assert.deepEqual(scanWith('{ "contextFileName": "AGENTS.md" }').leftoverInstructionFiles, ["GEMINI.md"]);
+		assert.deepEqual(
+			scanWith('{ "contextFileName": "AGENTS.md", "context": { "fileName": "GEMINI.md" } }').leftoverInstructionFiles,
+			[],
+			"context.fileName wins over the v1 key",
+		);
+	});
+
+	test("no broken flag without AGENTS.md: a vault that hasn't upgraded gets no instruction-file findings", () => {
+		withFiles(["GEMINI.md"], (root) => {
+			rawSettings(root, "{ broken");
+			assert.equal(scanActiveHygiene(root, NOW, DEFAULTS).geminiSettingsBroken, false);
 		});
 	});
 
@@ -833,5 +907,35 @@ describe("leftover CLAUDE.md beside AGENTS.md (#321)", () => {
 		withFiles(["CLAUDE.md"], (root) => {
 			assert.equal(scanActiveHygiene(root, NOW, DEFAULTS).leftoverInstructionFiles.includes("CLAUDE.md"), false);
 		});
+	});
+});
+
+/**
+ * stripJsonComments matches strip-json-comments 3.1.1, the version gemini-cli
+ * pins, character for character (#380), not only in whether JSON.parse then
+ * accepts the result. Expected outputs are 3.1.1's own, as of 2026-10-13.
+ */
+describe("stripJsonComments, as strip-json-comments 3.1.1", () => {
+	test("an unterminated string runs to the end: a // after it is string, not comment", () => {
+		assert.equal(stripJsonComments('{ "a": "unterminated // x'), '{ "a": "unterminated // x');
+	});
+
+	test("comments become spaces, line breaks kept, CRLF included", () => {
+		assert.equal(stripJsonComments('{ // c\r\n"a": 1 /* b */ }'), '{     \r\n"a": 1         }');
+		assert.equal(stripJsonComments('{ "a": 1 } /* open'), '{ "a": 1 }        ');
+	});
+
+	test("a quote after an odd run of backslashes doesn't end the string", () => {
+		assert.equal(stripJsonComments(String.raw`{ "a": "12\" // in" }`), String.raw`{ "a": "12\" // in" }`);
+		assert.equal(stripJsonComments(String.raw`{ "a": "x\\" // out` + "\n}"), String.raw`{ "a": "x\\"       ` + "\n}");
+	});
+
+	test("one pass: an unterminated string of escaped quotes stays linear", () => {
+		// The regex form took 61.6 ms at 8,000 and grows with the square, so about
+		// 10 s here; the scan takes a few ms, so the bound holds on a slow runner.
+		const text = '{ "a": "' + '\\"'.repeat(100_000);
+		const start = performance.now();
+		assert.equal(stripJsonComments(text), text);
+		assert.ok(performance.now() - start < 500);
 	});
 });

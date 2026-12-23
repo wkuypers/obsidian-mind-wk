@@ -34,6 +34,7 @@ type HookConfig = {
 	readonly hooks?: Record<
 		string,
 		ReadonlyArray<{
+			readonly matcher?: string;
 			readonly hooks?: ReadonlyArray<{
 				readonly type?: string;
 				readonly command?: string;
@@ -73,6 +74,23 @@ const configs: ReadonlyArray<{
 function loadConfig(relPath: string): HookConfig {
 	const raw = readFileSync(resolve(repoRoot, relPath), { encoding: "utf-8" });
 	return JSON.parse(raw) as HookConfig;
+}
+
+/** A matcher read as a regex over the whole name, as Claude Code and Codex read it (and Gemini, for tool events). */
+const regex = (matcher: string, name: string) => new RegExp(`^(?:${matcher})$`).test(name);
+
+/** Whether any entry fires on `name`: one with no matcher matches everything. */
+function firesOn(
+	entries: ReadonlyArray<{ readonly matcher?: string }>,
+	name: string,
+	matches: (matcher: string, name: string) => boolean,
+): boolean {
+	return entries.some((e) => e.matcher === undefined || matches(e.matcher, name));
+}
+
+/** The config's entries for `event` that run `script`, matcher and all. */
+function entriesRunning(relPath: string, event: string, script: string) {
+	return (loadConfig(relPath).hooks?.[event] ?? []).filter((e) => (e.hooks ?? []).some((h) => h.command?.includes(script)));
 }
 
 function eachNodeHookCommand(
@@ -222,13 +240,13 @@ describe("hook config — Claude commands find the vault root from a subfolder (
 	const commands = eachNodeHookCommand(loadConfig(".claude/settings.json"));
 	const scriptOf = (command: string) => /\/\.claude\/scripts\/([a-z-]+\.ts)"$/.exec(command)?.[1] ?? "";
 
-	test("every command walks up with the same text: one rule, five copies that cannot drift", () => {
+	test("every command walks up with the same text: one rule, copies that cannot drift", () => {
 		// JSON cannot share a snippet, so each command carries the walk-up. Each
 		// copy is also run below, but only this keeps one copy from quietly
 		// losing a branch (the fallback, say) that the run cases happen not to reach.
 		const walkOf = (command: string) => command.slice(0, command.indexOf("/.claude/scripts/"));
 		const walks = new Set(commands.map(({ command }) => walkOf(command)));
-		assert.equal(commands.length, 5);
+		assert.equal(commands.length, 6);
 		assert.equal(walks.size, 1, `the walk-up differs between commands:\n${[...walks].join("\n")}`);
 		assert.match([...walks][0]!, /vault-manifest\.json/);
 	});
@@ -417,6 +435,83 @@ describe("hook config — Codex and Gemini commands run under their agents' shel
 			const env = { ...process.env };
 			delete env["CODEX_PROJECT_DIR"];
 			ran(bash(command, env), scriptIn(command));
+		});
+	}
+});
+
+describe("hook config — SessionStart fires for every source the agent documents (#352)", () => {
+	// Each agent matches SessionStart's matcher against the session's source
+	// its own way, and a matcher written for one rule silently matches nothing
+	// under another: Gemini's "startup|resume" equalled no source, so
+	// session-start never ran there.
+	// Gemini: a lifecycle matcher is an exact string, "" or "*" matching all
+	// (packages/core/src/hooks/hookPlanner.ts: matchesTrigger is
+	// matcher === trigger; gemini-cli main as of 2026-10-13).
+	const exact = (matcher: string, source: string) => ["", "*", source].includes(matcher.trim());
+	const FOUR_SOURCES = ["startup", "resume", "clear", "compact"];
+	const agents: ReadonlyArray<{
+		readonly label: string;
+		readonly path: string;
+		readonly sources: readonly string[];
+		readonly matches: (matcher: string, source: string) => boolean;
+	}> = [
+		// Claude Code: a regex over startup|resume|clear|compact (hooks reference).
+		{ label: "Claude Code", path: ".claude/settings.json", sources: FOUR_SOURCES, matches: regex },
+		// Codex: "matcher is applied to source for this event. Values are startup,
+		// resume, clear, and compact", and "The matcher field is a regex string"
+		// (developers.openai.com/codex/hooks, as of 2026-10-13).
+		{ label: "Codex CLI", path: ".codex/hooks.json", sources: FOUR_SOURCES, matches: regex },
+		// Gemini: sources startup|resume|clear (docs/hooks/reference.md).
+		{ label: "Gemini CLI", path: ".gemini/settings.json", sources: ["startup", "resume", "clear"], matches: exact },
+	];
+
+	for (const agent of agents) {
+		test(`${agent.label}: session-start runs on every documented source`, () => {
+			const entries = entriesRunning(agent.path, "SessionStart", "session-start.ts");
+			assert.ok(entries.length > 0, "a SessionStart entry runs session-start.ts");
+			for (const source of agent.sources) {
+				assert.ok(firesOn(entries, source, agent.matches), `no SessionStart matcher fires on source "${source}"`);
+			}
+		});
+	}
+
+	// Gemini's tool events (BeforeTool, AfterTool) take a regex; every other
+	// event compares its matcher exactly, so a regex there matches nothing.
+	test("Gemini CLI: no lifecycle matcher is written as a regex", () => {
+		const TOOL_EVENTS = new Set(["BeforeTool", "AfterTool"]);
+		for (const [event, entries] of Object.entries(loadConfig(".gemini/settings.json").hooks ?? {})) {
+			if (TOOL_EVENTS.has(event)) continue;
+			for (const { matcher } of entries) {
+				if (matcher === undefined) continue;
+				assert.match(matcher.trim(), /^(\*|[\w-]*)$/, `${event}'s matcher ${JSON.stringify(matcher)} is compared exactly`);
+			}
+		}
+	});
+});
+
+describe("hook config — write validation fires on each agent's own file tools (#353)", () => {
+	// validate-write runs after a file write; each agent names its file tools
+	// differently, and a matcher with another agent's names never fires.
+	const agents: ReadonlyArray<{ readonly label: string; readonly path: string; readonly event: string; readonly tools: readonly string[] }> = [
+		// Claude Code: Write and Edit (hooks reference).
+		{ label: "Claude Code", path: ".claude/settings.json", event: "PostToolUse", tools: ["Write", "Edit"] },
+		// Codex: "For file edits through apply_patch, matcher values can use
+		// apply_patch, Edit, or Write" (developers.openai.com/codex/hooks, as of
+		// 2026-10-13). An apply_patch payload names its files in the patch (#354).
+		{ label: "Codex CLI", path: ".codex/hooks.json", event: "PostToolUse", tools: ["Write", "Edit", "apply_patch"] },
+		// Gemini: write_file and replace (gemini-cli
+		// tools/definitions/base-declarations.ts, as of 2026-10-13); tool-event
+		// matchers are regexes (hooks/hookPlanner.ts).
+		{ label: "Gemini CLI", path: ".gemini/settings.json", event: "AfterTool", tools: ["write_file", "replace"] },
+	];
+
+	for (const agent of agents) {
+		test(`${agent.label}: validate-write's matcher matches ${agent.tools.join(" and ")}`, () => {
+			const entries = entriesRunning(agent.path, agent.event, "validate-write.ts");
+			assert.ok(entries.length > 0, `a ${agent.event} entry runs validate-write.ts`);
+			for (const tool of agent.tools) {
+				assert.ok(firesOn(entries, tool, regex), `no matcher fires on ${tool}`);
+			}
 		});
 	}
 });

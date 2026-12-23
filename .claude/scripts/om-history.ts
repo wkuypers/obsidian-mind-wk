@@ -24,7 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMainModule } from "./lib/main-guard.ts";
 import { buildReport, projectsRootDefault, readSessions, transcriptDirs, vaultRootOf } from "./lib/om-history.ts";
-import { projectSlug } from "./tidy-fix.ts";
+import { projectSlug } from "./lib/memory-refresh.ts";
 
 function usage(msg: string): never {
 	process.stderr.write(`${msg}\nUsage: om-history.ts [--days N] [--vault <path>]\n`);

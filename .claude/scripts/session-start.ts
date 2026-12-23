@@ -25,8 +25,8 @@ import {
 	statSync,
 	type Dirent,
 } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
-import { homedir, tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	take,
@@ -54,10 +54,12 @@ import {
 	collectOpenTasks,
 	applyInjectionBudget,
 	effectiveInjectionBudget,
+	enveloped,
 	parseInjectionBudget,
 	parseInstructionBudget,
 	DEFAULT_INSTRUCTION_BUDGET_BYTES,
 	METER_HEADROOM,
+	utf8Bytes,
 	type InjectionBudget,
 	parseListingCollapseThreshold,
 	shouldCollapseDir,
@@ -75,7 +77,9 @@ import {
 	buildQmdCommand,
 	qmdVersionAtLeast,
 	resolveQmdEntry,
+	spawnDetachedQmd,
 } from "./lib/qmd.ts";
+import { qmdCwdFor, qmdPathsAgainst } from "./lib/qmd-cwd.ts";
 import {
 	formatActiveHygiene,
 	parseMemoryRoot,
@@ -83,11 +87,16 @@ import {
 	scanActiveHygiene,
 } from "./lib/active-hygiene.ts";
 
-import { fitWithMeter, HOOK_OUTPUT_LIMIT, type OutputLimit, readStdinJson } from "./lib/hook-io.ts";
+import { takeReinject } from "./lib/reinject.ts";
+import { HANDOFF_DIR } from "./lib/stop-handoff.ts";
+import { forget, HINT_STATE_PATH, SUBJECT_KEY } from "./lib/hint-state.ts";
+import { debug, envelopedLimit, fitWithMeter, type OutputLimit, readStdinJson, writeHookOutput } from "./lib/hook-io.ts";
 import { readOmMod } from "./lib/om-mod.ts";
+import { refreshMemoryIndex } from "./lib/memory-refresh.ts";
+import { syncCheckEnabled, vaultSyncNote } from "./lib/vault-sync.ts";
 import { resolveProjectDir } from "./lib/project-dir.ts";
 
-type HookInput = { readonly source?: unknown };
+type HookInput = { readonly source?: unknown; readonly session_id?: unknown; readonly om_reinject?: unknown };
 
 // The SessionStart payload carries `source` (startup/clear/resume/compact).
 // Missing or unparseable stdin fails open to full mode. stdin is OPTIONAL
@@ -139,10 +148,17 @@ if (envFile) {
 	}
 }
 
+// What the agent read about a subject does not survive a compaction, so the
+// next mention names its notes again (classify-message.ts, #430). Before the
+// stand-down: this run is the one that always gets the real event.
+if (hookInput?.source === "compact" && typeof hookInput.session_id === "string" && hookInput.session_id !== "") {
+	forget(HINT_STATE_PATH, hookInput.session_id, SUBJECT_KEY);
+}
+
 // A Claude Code mod that delivers this layer itself flags the event it
 // passes down (lib/om-mod.ts): stand down before every other side effect,
 // since the mod's own run of this script performs them. The export above is
-// the exception: Claude Code gives CLAUDE_ENV_FILE to hook processes only, so
+// an exception: Claude Code gives CLAUDE_ENV_FILE to hook processes only, so
 // the mod's run never sees it and this run is the only one that can write it.
 // `deliver` is the mod's run: the output becomes an instruction file, which
 // compaction keeps whole, so it is always the full layer and is not held
@@ -150,7 +166,15 @@ if (envFile) {
 const omMod = readOmMod(hookInput);
 if (omMod === "standdown") process.exit(0);
 const delivering = omMod === "deliver";
-const mode = delivering ? "full" : injectionMode(hookInput?.source);
+// A Gemini session compressed since its context was injected (#357) gets it
+// here instead of on its next prompt, and in full whatever the source: the
+// compression summarised away the sections the compact form points at. Taking
+// the stored context consumes it, so after the stand-down, which injects nothing.
+const compressed =
+	typeof hookInput?.session_id === "string" && hookInput.session_id !== "" && takeReinject(HANDOFF_DIR, hookInput.session_id) !== null;
+// Taking it here leaves classify-message.ts nothing to take, so its forget would not run.
+if (compressed) forget(HINT_STATE_PATH, hookInput?.session_id as string, SUBJECT_KEY);
+const mode = delivering || compressed ? "full" : injectionMode(hookInput?.source);
 
 process.chdir(cwd);
 
@@ -173,7 +197,12 @@ const infraRootFilenames = parseInfraRootFilenames(manifestJson);
 // Route through `buildQmdCommand` so the shim-bypass logic that fixes
 // the MCP wrapper applies here too.
 const qmdIndex = resolveQmdIndex(manifestJson, cwd);
-const qmdEntry = resolveQmdEntry();
+// Gemini's PreCompress builds the context to re-inject (lib/session-start-run.ts,
+// #357): no qmd work in that run. The probes, self-heal and version check ran
+// at startup, a 20 s rebuild here would spend the run's whole budget, and
+// PreCompress started its own refresh.
+const reinjectBuild = hookInput?.om_reinject === true;
+const qmdEntry = reinjectBuild ? null : resolveQmdEntry();
 
 // qmd is OPTIONAL in this template: every self-heal path below is gated on
 // a resolvable install (`qmdEntry !== null`). A machine without qmd gets no
@@ -198,6 +227,7 @@ if (qmdIndex !== null && qmdEntry !== null) {
 		encoding: "utf-8",
 		timeout: 5_000,
 		shell: preflightCmd.shell,
+		windowsHide: true,
 	});
 	if (isQmdNativeAbiMismatch(preflight.stderr ?? "")) {
 		const pkgRoot = qmdPackageRootFromEntry(qmdEntry);
@@ -207,6 +237,7 @@ if (qmdIndex !== null && qmdEntry !== null) {
 				encoding: "utf-8",
 				timeout: 20_000,
 				shell: true,
+				windowsHide: true,
 			});
 			qmdSelfHealNote =
 				rebuild.status === 0
@@ -228,6 +259,7 @@ if (qmdMinVersion !== null && qmdEntry !== null) {
 		encoding: "utf-8",
 		timeout: 5_000,
 		shell: versionCmd.shell,
+		windowsHide: true,
 	});
 	if (v.status === 0 && !qmdVersionAtLeast(v.stdout ?? "", qmdMinVersion)) {
 		qmdVersionNote = `⚠️ Installed qmd (${(v.stdout ?? "").trim()}) is below this vault's declared minimum (${qmdMinVersion}) — semantic search may misbehave. Update: \`npm i -g @tobilu/qmd\`, then re-run the bootstrap.`;
@@ -265,24 +297,17 @@ const qmdUpdate = bootstrapNeeded
 		}
 	: buildQmdCommand(qmdEntry, qmdArgsWithIndex(qmdIndex, ["update"]));
 // Bootstrap resolves the script + vault-manifest.json relative to the vault
-// cwd; the update path pins cwd to tmpdir. `cwd: tmpdir()` keeps the
-// detached child from holding the vault dir as its working directory —
-// `qmd update --index <name>` reads collection paths from YAML, so cwd is
-// irrelevant to the work, and pinning it to the OS tmpdir means `rm -rf`
-// of the vault (or a test cleanup) never races a stale qmd handle on
-// Windows.
-const qmdCwd = bootstrapNeeded ? cwd : tmpdir();
-const qmdChild = spawn(qmdUpdate.cmd, qmdUpdate.args as string[], {
-	stdio: "ignore",
-	shell: qmdUpdate.shell,
-	detached: true,
-	windowsHide: true,
-	cwd: qmdCwd,
-});
-// Silence the spawn-error event so a missing qmd doesn't crash the hook;
-// qmd is optional and the hook already degrades when it's not installed.
-qmdChild.on("error", () => undefined);
-qmdChild.unref();
+// cwd. The update runs where the refresh worker's qmd steps run, by the same
+// rule (lib/qmd-cwd.ts, #404): the OS temp folder, so the detached child
+// never holds the vault open on Windows, unless qmd would find a different
+// local config there, with its cwd-relative paths read against the vault.
+const qmdCwd = bootstrapNeeded ? cwd : qmdCwdFor(cwd, qmdIndex);
+const qmdEnv = bootstrapNeeded ? undefined : qmdPathsAgainst(cwd, process.env);
+// VAULT_QMD_REFRESH=off (every test process carries it) stops this detached
+// update too, the same as the write-time refresh worker (#337): a test's
+// session-start would otherwise leave a qmd update or bootstrap running
+// against its temp vault after the run.
+if (!reinjectBuild) spawnDetachedQmd(qmdUpdate, "session-start", qmdCwd, qmdEnv);
 
 type CmdResult =
 	| { readonly kind: "ok"; readonly stdout: string }
@@ -297,6 +322,7 @@ function runCmd(
 	const r = spawnSync(cmd, args as string[], {
 		encoding: "utf-8",
 		timeout: timeoutMs,
+		windowsHide: true,
 	});
 	if (
 		r.error &&
@@ -333,7 +359,7 @@ function northStarSection(priority: number): BudgetSection {
 	if (ladder.headlines.length > 0) {
 		levels.push(
 			{ name: "headlines", body: renderHeadlines(ladder.headlines) },
-			{ name: "top-N", fit: (room) => topHeadlines(ladder.headlines, room) },
+			{ name: "top-N", fit: (fits) => topHeadlines(ladder.headlines, fits) },
 		);
 	}
 	return { header, body: ladder.full, priority, fallback: NORTH_STAR_POINTER, levels };
@@ -641,6 +667,22 @@ if (qmdVersionNote !== null) {
 	});
 }
 
+// Notes missing here, or only here, when the vault asked for the check (#432).
+// Not in Gemini's re-injection build, which is this same session.
+const syncNote = !reinjectBuild && syncCheckEnabled(manifestJson) ? vaultSyncNote(cwd) : null;
+if (syncNote !== null) sections.push({ header: "### Vault Sync", body: syncNote, priority: PRIORITY.LOAD_BEARING });
+
+// brain/ may have changed since the last session here, by a pull above all
+// (#425). Not in Gemini's re-injection build, which is this same session.
+const memoryProblem = reinjectBuild ? null : refreshMemoryIndex(cwd);
+if (memoryProblem !== null) {
+	sections.push({
+		header: "### Memory Index",
+		body: `⚠️ ${memoryProblem.text}`,
+		priority: PRIORITY.LOAD_BEARING,
+	});
+}
+
 // Hygiene drift flags (#98/#103/#106): silent when the vault is clean, so
 // the section only spends tokens when it has something to say.
 const hygieneLines = formatActiveHygiene(
@@ -671,24 +713,33 @@ if (hygieneLines.length > 0) {
 const budget: InjectionBudget = delivering
 	? { bytes: parseInstructionBudget(manifestJson) ?? DEFAULT_INSTRUCTION_BUDGET_BYTES }
 	: effectiveInjectionBudget(parseInjectionBudget(manifestJson));
-const budgeted = applyInjectionBudget(sections, budget.bytes);
+// On the hook path the context goes out inside a JSON envelope (#340): Gemini
+// parses a hook's stdout as JSON and reads context only from
+// hookSpecificOutput.additionalContext (per its hooks reference as of
+// 2026-10-13, not observed), and Claude Code accepts the same shape. So the
+// budget, the backstop cut and the meter's figure all use the encoded size.
+// A mod's deliver run stays plain text: it becomes an instruction file.
+const measure = delivering ? utf8Bytes : enveloped;
+const budgeted = applyInjectionBudget(sections, budget.bytes, measure);
 const limit: OutputLimit = delivering
 	? { max: budget.bytes + METER_HEADROOM, unit: "bytes", name: "the instruction budget" }
-	: HOOK_OUTPUT_LIMIT;
+	: envelopedLimit("SessionStart");
 
-process.stdout.write(
-	fitWithMeter(
-		budgeted.text + "\n",
-		(cut, bodyBytes) =>
-			formatInjectionSize(bodyBytes, {
-				budgetBytes: budget.bytes,
-				collapsed: budgeted.collapsed,
-				degraded: budgeted.degraded,
-				cutSections: budgeted.cut,
-				clampedFrom: budget.clampedFrom,
-				cut,
-				cutTo: limit.name,
-			}),
-		limit,
-	),
+const context = fitWithMeter(
+	budgeted.text + "\n",
+	// Uncut, the size the budget judged, without the separator line added here.
+	(cut, bodySize) =>
+		formatInjectionSize(cut ? bodySize : budgeted.bytes, {
+			budgetBytes: budget.bytes,
+			collapsed: budgeted.collapsed,
+			degraded: budgeted.degraded,
+			cutSections: budgeted.cut,
+			clampedFrom: budget.clampedFrom,
+			cut,
+			cutTo: limit.name,
+		}),
+	limit,
+	measure,
 );
+if (delivering) process.stdout.write(context);
+else writeHookOutput("SessionStart", context);

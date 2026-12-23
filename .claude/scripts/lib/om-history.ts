@@ -19,7 +19,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
-import { projectSlug } from "../tidy-fix.ts";
+import { projectSlug } from "./memory-refresh.ts";
 
 export interface Prompt {
 	sessionId: string;

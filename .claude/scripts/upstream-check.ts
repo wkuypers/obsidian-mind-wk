@@ -106,6 +106,7 @@ function git(cwd: string, args: readonly string[]): string {
 		cwd,
 		encoding: "utf8",
 		maxBuffer: 64 * 1024 * 1024,
+		windowsHide: true,
 		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
 	});
 	if (r.status !== 0) {
@@ -115,11 +116,11 @@ function git(cwd: string, args: readonly string[]): string {
 }
 
 function isCommit(dir: string, sha: string): boolean {
-	return spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: dir }).status === 0;
+	return spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd: dir, windowsHide: true }).status === 0;
 }
 
 function isAncestor(dir: string, a: string, b: string): boolean {
-	return spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: dir }).status === 0;
+	return spawnSync("git", ["merge-base", "--is-ancestor", a, b], { cwd: dir, windowsHide: true }).status === 0;
 }
 
 function latestTag(dir: string, repo: string): string | null {

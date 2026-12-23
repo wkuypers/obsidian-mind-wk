@@ -110,7 +110,7 @@ shardmind install github:breferrari/obsidian-mind
 
 1. 将已安装的文件夹作为 **Obsidian 仓库** 打开
 2. 在 设置 → 通用 中启用 **Obsidian CLI**（需要 Obsidian 1.12+）
-3. 在仓库目录中运行你的 Agent：**`claude`**、**`codex`** 或 **`gemini`**
+3. 在仓库目录中运行你的 Agent：**`claude`**、**`codex`** 或 **`gemini`**。Codex 只有在文件夹被信任、且每个钩子都被批准后才会运行 vault 的钩子：见[与其他 Agent 配合使用](#-与其他-agent-配合使用)。
 4. 开始谈论工作
 
 [ShardMind](https://github.com/breferrari/shardmind) 是 Obsidian 仓库模板的包管理器。安装时会添加 `.shardmind/` 旁挂目录，提供向导、可选模块（不需要的可以跳过）和三方合并升级。所有值采用默认值时，安装结果与 `git clone` 字节等价——克隆体验完全保留。从已安装的仓库中删除 `.shardmind/` 和 `shard-values.yaml`，仓库仍可正常工作：ShardMind 是附加功能，并非必需。
@@ -184,7 +184,7 @@ QMD **在本地运行三个小模型**，因此不需要配置 API 密钥，没�
 
 **文件夹按用途组织，链接按含义组织。** 一个笔记存放在一个文件夹中（它的归属），但链接到许多笔记（它的上下文）。Agent 维护这个图谱——自动将工作笔记链接到人员、决策和能力项。当绩效评估季到来时，每个能力项笔记上的反向链接就是现成的证据链。一个没有链接的笔记就是一个 bug。
 
-**仓库优先的记忆** 使上下文能跨会话和设备持续存在。所有持久知识存储在 `brain/` 主题笔记中（git 跟踪、Obsidian 可浏览、相互链接）。Claude Code 的 `MEMORY.md`（`~/.claude/`）是一个自动加载的索引，指向仓库中的位置——本身不存储内容。这意味着记忆可以在更换设备后保留，并且是知识图谱的一部分。
+**仓库优先的记忆** 使上下文能跨会话和设备持续存在。所有持久知识存储在 `brain/` 主题笔记中（git 跟踪、Obsidian 可浏览、相互链接）。Claude Code 的 `MEMORY.md`（`~/.claude/`）是一个自动加载的索引，指向仓库中的位置——本身不存储内容。钩子会根据 `brain/` 重新生成它。这意味着记忆可以在更换设备后保留，并且是知识图谱的一部分。
 
 **会话有设计好的生命周期。** `SessionStart` 钩子自动注入你的北极星目标、活跃项目、最近变更、待办任务、完整的仓库文件列表和仓库卫生标志——Claude 每次会话都带着上下文启动，而不是从空白开始。结束时，说 "wrap up"，Claude 就会运行 `/om-wrap-up`——验证笔记、更新索引、发现未记录的成就。`CLAUDE.md` 规范了中间的一切：文件归档位置、链接方式、何时拆分笔记、如何处理决策和事件。
 
@@ -195,8 +195,9 @@ QMD **在本地运行三个小模型**，因此不需要配置 API 密钥，没�
 | 钩子 | 触发时机 | 功能 |
 |------|---------|------|
 | 🚀 SessionStart | 启动/恢复时 | QMD 重新索引＋自愈，注入北极星焦点、活跃工作、最近变更、任务、文件列表、仓库卫生标志 — 整体受字节预算约束（预算本身限制在 Claude Code 的钩子输出上限之内），末行为注入大小计量 |
-| 💬 UserPromptSubmit | 每条消息 | 对内容分类（决策、事件、成就、1:1、架构、人员、项目更新）并注入路由提示；同时把上一轮的 Stop 报告交给智能体 |
+| 💬 UserPromptSubmit | 每条消息 | 对内容分类（决策、事件、成就、1:1、架构、人员、项目更新）并注入路由提示；向智能体指出消息中提到的人员、团队和进行中项目的笔记；同时把上一轮的 Stop 报告交给智能体 |
 | ✍️ PostToolUse | 写入 `.md` 后 | 验证 frontmatter＋wikilinks，拦截误放的记忆文件，标记过大笔记（拆分而非删减）与写入时的主题集群 |
+| 🔎 PostToolUse | qmd 搜索后 | 若结果是已提升的原始捕获，则指出保存当前内容的笔记 |
 | 💾 PreCompact | 上下文压缩前 | 将会话记录备份到 `thinking/session-logs/` |
 | 🏁 Stop | 每次响应结束后 | 检查清单＋具体漂移发现（与 SessionStart 相同的卫生扫描），每个会话显示一次，仅在内容变化时再次显示；你只看到简短摘要（每个部分一行），完整报告随你的下一条消息交给智能体，由其判断是否处理；处理交给 `om-tidy` |
 
@@ -208,7 +209,7 @@ QMD **在本地运行三个小模型**，因此不需要配置 API 密钥，没�
 在 Claude Code 2.1.287 及以上版本中，仓库还附带一个 mod：`.claude/skills/obsidian-mind/`，一个在 Claude Code 内部运行的插件。它运行仓库自身的钩子脚本，只改变其输出到达会话的方式：
 
 - **会话上下文像 `CLAUDE.md` 一样以 instruction 文件的形式送达。** 压缩和 `/clear` 之后会被完整地重新读取（作为钩子输出时会缩减为一个指针），能送达通用子代理（钩子输出送达不了），也不会被 Claude Code 钩子输出的 10,000 字符上限截断。其预算是 `vault-manifest.json` 中的 `eager_layer_instruction_budget_bytes`；像未完成任务这样不会缩减的部分仍可能超出它。`/memory` 中显示为 `.claude/session-context.md`。
-- **Stop 报告变成回答下方的一行。** 发现项变化时，你会在 Claude 的回复下方看到 `obsidian-mind: vault check: …`，而 Claude 会随你的下一条消息收到完整报告，对你不可见。标记为紧急的发现项则会立即送达 Claude（你每发送一条消息最多一次，第二个会在报告中等待）；模板自身的报告中没有这类发现项。
+- **Stop 报告变成回答下方的一行。** 发现项变化时，你会在 Claude 的回复下方看到以该 mod 名称开头的一行 `obsidian-mind: vault check: …`。Claude Code 会把在 Stop 上作出应答的插件名称用 `+` 连接起来，因此当其他插件也作出应答时，该标签会显示为 `obsidian-mind+<插件>: vault check: …`。Claude 会随你的下一条消息收到完整报告，对你不可见。标记为紧急的发现项则会立即送达 Claude（你每发送一条消息最多一次，第二个会在报告中等待）；模板自身的报告中没有这类发现项。
 
 对于它处理的每个事件，mod 会通知对应的钩子让出。在 mod 未加载的地方，钩子与以前完全一样地运行：Codex 和 Gemini、旧版 Claude Code、在仓库子文件夹中启动的会话（请在仓库根目录启动，或 `/cd` 到根目录后执行 `/clear`）、以及未信任的文件夹。只有在你接受了 Claude Code 对该仓库的信任提示之后，mod 才会加载。
 
@@ -232,6 +233,7 @@ obsidian-mind **不会**将整个 vault 加载到上下文中。它使用分层�
 | **始终** | `CLAUDE.md` + SessionStart 上下文（北极星摘要、git 摘要、任务、vault 文件列表） | 会话启动时 | 以清单中的预算为上限（预算本身限制在 Claude Code 10,000 字符的钩子输出上限之内）；每次会话末尾的计量器报告实际大小 |
 | **按需** | QMD 语义搜索结果 | Agent 需要特定上下文时 | 精准定向 |
 | **触发** | 分类路由提示 | 每条消息 | ~100 tokens |
+| **触发** | 所提到人员和项目的笔记 | 会话中首次提及时 | ~150 tokens |
 | **触发** | PostToolUse 验证 | `.md` 写入后 | ~200 tokens |
 | **罕见** | 完整文件读取 | 仅在明确需要时 | 可变 |
 
@@ -244,6 +246,12 @@ obsidian-mind 支持 Claude Code、Codex CLI 和 Gemini CLI。`CLAUDE.md` 中的
 **Claude Code** — 完整支持。钩子、命令、子代理和记忆系统全部开箱即用。
 
 **Codex CLI** — 原生读取 `AGENTS.md`。`.codex/hooks.json` 中的钩子配置连接了与 Claude Code 相同的钩子脚本 — 会话上下文、消息分类和写入验证自动工作。
+
+Codex 只有在两种信任都具备时才会运行项目的钩子（使用 Codex CLI 0.160.0 观察，截至 2026-10-13，[#345](https://github.com/breferrari/obsidian-mind/issues/345)）：
+- **vault 文件夹已被信任。** Codex 将其记录在 `~/.codex/config.toml` 的 `[projects.'<path>']` 下。在 Windows 上，键是带 `\\?\` 前缀的路径，例如 `[projects.'\\?\C:\path\to\vault']`。
+- **每个钩子已被批准。** Codex 将每次批准作为 `trusted_hash` 存储在 `[hooks.state]` 下。在交互式 `codex` 会话中批准预计会写入这些条目（推断：#345 的检查用仅适用于单次非交互运行的标志 `--dangerously-bypass-hook-trust` 代替了它们）。
+
+两者都具备之前，Codex 不会运行任何钩子，会话也得不到 vault 上下文。
 
 **Gemini CLI** — 原生读取 `GEMINI.md`。`.gemini/settings.json` 中的钩子配置将 Gemini 的事件名称映射到共享钩子脚本。
 
@@ -442,7 +450,7 @@ templates/              带有 YAML frontmatter 的 Obsidian 模板
   agents/               9 个子代理
   scripts/              钩子脚本 + charcount.ts 工具
   skills/               Obsidian + QMD 技能，obsidian-mind mod
-  settings.json         5 个钩子配置
+  settings.json         钩子配置
 
 .scripts/                仓库级工具 — QMD 引导脚本（新克隆时运行一次）
 
@@ -583,7 +591,7 @@ Agent 将会：
 
 ## 🗺️ 路线图
 
-**欢迎贡献。** 对于超过单文件的改动，请先创建 Issue。特别是涉及 Hook、安装流程或运行环境要求的改动。可以避免你做出无法合并的工作。
+**欢迎提交 Issue 和 Bug 报告。** 代码贡献采用指派制：在 Issue 下留言申请，被指派后再提交 PR。针对未指派给你的 Issue 的 PR 会不经审查直接关闭。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ---
 

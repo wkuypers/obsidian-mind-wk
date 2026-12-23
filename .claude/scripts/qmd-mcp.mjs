@@ -126,8 +126,145 @@ function localQmdEntry() {
 	}
 }
 
-function globalQmdEntry() {
+function readTextOrNull(path) {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return null;
+	}
+}
 
+/**
+ * The duplicate of lib/qmd.ts's npmGlobalRoot (and, below, globalQmdEntry and
+ * askNpmForRoot), kept in step by hand: change
+ * that one first, then carry the change here with the types removed.
+ *
+ * Where npm keeps global packages, without spawning it (#349): `npm root -g`
+ * is a shell plus a Node start on every resolve (0.1-1 s on CI runners,
+ * measured 2026-10-13, #349). Only the
+ * cheap exact cases are worked out here; anything else returns null, and the
+ * caller asks npm, which gives its exact answer at the old cost.
+ *
+ * 1. npm_config_prefix in the env (any case): use it if it's an absolute path
+ *    with no `${` and no surrounding whitespace, else ask npm.
+ * 2. PREFIX, DESTDIR, npm_config_userconfig or npm_config_globalconfig set →
+ *    ask npm.
+ * 3. ~/.npmrc (HOME before the OS home) or `<node prefix>/etc/npmrc` has a
+ *    line setting `prefix` or `globalconfig`, sections included, or a key
+ *    npm's ini would rewrite (quoted, which it unquotes, escapes and all;
+ *    built from `${…}`; or holding `;` or `#`, which cut it, brackets, a
+ *    backslash or whitespace) → ask npm. An npmrc with only auth or
+ *    registry lines (or `save-prefix`) doesn't count.
+ * 4. The builtin npmrc: on Windows, the installer's exact
+ *    `prefix=${APPDATA}\npm` → %APPDATA%\npm. Any other line there setting
+ *    `prefix`, `globalconfig` or `userconfig` (which moves the user npmrc),
+ *    or a key npm's ini would rewrite → ask npm.
+ * 5. Otherwise Node's own prefix.
+ *
+ * 4 and 5 hold only when npm sits beside this Node; where it doesn't
+ * (Homebrew, Debian's packaged npm), ask npm. Env values are read as npm
+ * reads them: only "" skipped, nothing trimmed, the last of several winning
+ * (@npmcli/config's loadEnv, read in npm 10.9.2 on 2026-10-14). Rule 3 needs a home: when
+ * the OS can't name one (a UID with no passwd entry), ask npm.
+ *
+ * Packages sit in `<prefix>\node_modules` on Windows and
+ * `<prefix>/lib/node_modules` elsewhere.
+ */
+export function npmGlobalRoot(at = {}) {
+	const vars = at.env ?? process.env;
+	const win = (at.platform ?? process.platform) === "win32";
+	const execPath = at.execPath ?? process.execPath;
+	const readText = at.readText ?? readTextOrNull;
+	// Rule 1's env reading: the last non-empty value, untrimmed.
+	const npmConfig = (key) => {
+		const want = `npm_config_${key}`;
+		let found;
+		for (const [name, value] of Object.entries(vars)) {
+			if (name.toLowerCase() === want && value) found = value;
+		}
+		return found;
+	};
+	const lines = (file) =>
+		(readText(file) ?? "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "" && !/^[;#]/.test(l));
+	// Rules 3 and 4: a line setting one of `keys`, or one whose key npm's
+	// ini would turn into something this can't read: quoted (unquoted and
+	// decoded), built from `${…}`, or holding `;` or `#` (ini cuts the key
+	// there), brackets, a backslash or whitespace. Auth keys (`//host/path/:_authToken`, with % ~ +) are
+	// plain. Section headers set nothing.
+	const settingLines = (file, keys = ["prefix", "globalconfig"]) =>
+		lines(file).filter((l) => {
+			if (l.startsWith("[")) return false;
+			const key = l.split("=", 1)[0].trim();
+			return keys.includes(key.toLowerCase()) || /^["']|\$\{|[\s[\]\\;#]/.test(key);
+		});
+	// Absolute in npm's sense: on a Windows host, `\npm` is drive-relative.
+	// Padded values ask npm: how its path handling treats them is not read here.
+	const exactPath = (value) =>
+		value === value.trim() &&
+		isAbsolute(value) &&
+		!value.includes("${") &&
+		(process.platform !== "win32" || !/^[\\/](?![\\/])/.test(value));
+	const layout = (prefix) => (win ? join(prefix, "node_modules") : join(prefix, "lib", "node_modules"));
+
+	// 1.
+	const fromEnv = npmConfig("prefix");
+	if (fromEnv !== undefined) return exactPath(fromEnv) ? layout(fromEnv) : null;
+
+	// 2.
+	if (vars["PREFIX"] || vars["DESTDIR"] || npmConfig("userconfig") !== undefined || npmConfig("globalconfig") !== undefined) {
+		return null;
+	}
+
+	// 3.
+	let home;
+	try {
+		home = at.home ?? (vars["HOME"] || (at.osHome ?? homedir)());
+	} catch {
+		return null; // no home to find ~/.npmrc in (a UID with no passwd entry)
+	}
+	const nodePrefix = win ? dirname(execPath) : dirname(dirname(execPath));
+	if (settingLines(join(home, ".npmrc")).length > 0 || settingLines(join(nodePrefix, "etc", "npmrc")).length > 0) {
+		return null;
+	}
+
+	// 4 and 5 hold only for the npm that sits beside this Node; Homebrew and
+	// Debian keep npm (and its builtin npmrc) elsewhere, so ask npm there.
+	const npmDir = join(win ? nodePrefix : join(nodePrefix, "lib"), "node_modules", "npm");
+	if (readText(join(npmDir, "package.json")) === null) return null;
+
+	// 4.
+	const builtin = settingLines(join(npmDir, "npmrc"), ["prefix", "globalconfig", "userconfig"]);
+	if (builtin.length === 0) return layout(nodePrefix); // 5.
+	const appdata = vars["APPDATA"];
+	if (!win || builtin.length !== 1 || builtin[0] !== "prefix=${APPDATA}\\npm" || !appdata || !exactPath(appdata)) {
+		return null;
+	}
+	// npm's global npmrc then lives under that prefix.
+	const prefix = join(appdata, "npm");
+	return settingLines(join(prefix, "etc", "npmrc")).length > 0 ? null : layout(prefix);
+}
+
+/** @tobilu/qmd's entry under a global root, when it is there. */
+function qmdEntryUnder(root) {
+	const entry = join(root, "@tobilu", "qmd", "dist", "cli", "qmd.js");
+	return existsSync(entry) ? entry : null;
+}
+
+/**
+ * qmd's entry under npm's global root: under the root `npmGlobalRoot` works
+ * out when qmd is there, else under npm's own answer. A worked-out root
+ * models the npm beside this Node, and the npm on PATH can differ (a
+ * self-upgraded npm on Windows, mixed installs; inferred), so a miss there
+ * still asks npm (#399, 2026-10-14).
+ */
+export function globalQmdEntry(computed = npmGlobalRoot(), askNpm = askNpmForRoot) {
+	const known = computed === null ? null : qmdEntryUnder(computed);
+	if (known !== null) return known;
+	const root = askNpm();
+	return root === null ? null : qmdEntryUnder(root);
+}
+
+function askNpmForRoot() {
 	// Fallback for global npm installs that aren't on this package's resolution
 	// path — ask npm directly where global packages live. Bounded timeout so a
 	// hung npm process can't block MCP server startup indefinitely.
@@ -136,10 +273,12 @@ function globalQmdEntry() {
 	// stays clean on Node 24 (DEP0190 — args concatenated with shell:true is
 	// an injection risk in the general case; our command is a literal
 	// constant so the concatenated form is safe).
+	// windowsHide: under a windowless parent, a shell started without it opens a console window.
 	const npmRoot = spawnSync("npm root -g", {
 		shell: true,
 		encoding: "utf8",
 		timeout: 3000,
+		windowsHide: true,
 	});
 	if (
 		npmRoot.error ||
@@ -152,13 +291,8 @@ function globalQmdEntry() {
 	// Guard against success-with-empty-stdout or a relative path — either would
 	// make join() produce a path anchored at cwd, and existsSync could then
 	// match a local folder by accident.
-	const root = npmRoot.stdout.trim();
-	if (root === "" || !isAbsolute(root)) {
-		return null;
-	}
-
-	const entry = join(root, "@tobilu", "qmd", "dist", "cli", "qmd.js");
-	return existsSync(entry) ? entry : null;
+	const root = (npmRoot.stdout ?? "").trim();
+	return root === "" || !isAbsolute(root) ? null : root;
 }
 
 /**

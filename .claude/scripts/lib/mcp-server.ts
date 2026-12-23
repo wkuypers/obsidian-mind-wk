@@ -13,7 +13,7 @@
  */
 
 import { readFileSync, realpathSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 
 import type { VaultContext } from "./mcp-context.ts";
 import { INSTRUCTIONS, PROMPTS } from "./mcp-context.ts";
@@ -27,25 +27,26 @@ import {
 	vaultRelKeyRaw,
 } from "./mcp-exposure.ts";
 import { expandNote } from "./mcp-graph.ts";
-import { qmdProbe, qmdSearch, type QmdClient } from "./mcp-qmd-client.ts";
+import { qmdProbe, qmdSearch, vaultLifecycleReader, type QmdClient } from "./mcp-qmd-client.ts";
 import { callerProject, callerProjectSource, CALLER_VAR, isVaultItself, PROJECT_MARKER, sumAuditField, sanitize } from "./mcp-caller.ts";
 import { callerPlatforms, digestsFrom, resolvableNames, resolvableTargets } from "./mcp-memory-bridge.ts";
 import { captureNote, describeToolMarkup, toolMarkupRefusal } from "./mcp-capture.ts";
 import { semanticMemoryOrder } from "./mcp-memory-bridge.ts";
 import { TOOLS } from "./mcp-tools.ts";
-import { recallFrom, readMemories, type MemoryEntry } from "./memory-recall.ts";
+import { recallFrom, readMemories, servedAfterSupersession, type MemoryEntry } from "./memory-recall.ts";
 import {
 	resolvePromotedRef,
 	auditPromotions,
 	type PromotedResolution,
 	type NoteCache,
+	formatPromotedRef,
 } from "./memory-promoted.ts";
 import { createMemoryIndex } from "./memory-index.ts";
 import { validateMemory, writeMemory, renderMemory, resolveLinks, neutralizeWikilinks } from "./memory-write.ts";
 import { findSimilar } from "./memory-similarity.ts";
-import { markSuperseded, resolveSupersedes } from "./memory-supersede.ts";
+import { isServerOwned, markSuperseded, resolveSupersedes } from "./memory-supersede.ts";
 import { health } from "./memory-discover.ts";
-import { resolveQmdEntry, buildQmdCommand } from "./qmd.ts";
+import { resolveQmdEntry, buildQmdCommand, spawnDetachedQmd } from "./qmd.ts";
 import {
 	resolveReasonConfig,
 	reasonUsage,
@@ -145,18 +146,26 @@ export function missingRequired(tool: string | undefined, args: Record<string, u
  * retrievable at all and is synchronous and bounded; `embed` only decides where
  * it ranks and is detached, because it runs a local model.
  */
-export function reindexSync(indexName: string | null): boolean {
-	const run = (sub: string): boolean => {
-		try {
-			const entry = resolveQmdEntry();
-			const args = indexName ? ["--index", indexName, sub] : [sub];
-			const { cmd, args: argv, shell } = buildQmdCommand(entry, args);
-			const r = spawnSync(cmd, [...argv], { shell, timeout: REINDEX_TIMEOUT_MS, stdio: "ignore" });
-			return r.status === 0;
-		} catch {
-			return false;
-		}
-	};
+export function reindexSync(
+	indexName: string | null,
+	deps: { readonly run?: (sub: string) => boolean; readonly spawnEmbed?: (args: readonly string[]) => void } = {},
+): boolean {
+	const qmdArgs = (sub: string): string[] => (indexName ? ["--index", indexName, sub] : [sub]);
+	const run =
+		deps.run ??
+		((sub: string): boolean => {
+			try {
+				const { cmd, args: argv, shell } = buildQmdCommand(resolveQmdEntry(), qmdArgs(sub));
+				const r = spawnSync(cmd, [...argv], { shell, timeout: REINDEX_TIMEOUT_MS, stdio: "ignore", windowsHide: true });
+				return r.status === 0;
+			} catch {
+				return false;
+			}
+		});
+	// spawnDetachedQmd honours VAULT_QMD_REFRESH=off, which every test process
+	// carries: the embed is skipped, the update above still runs (#347).
+	const spawnEmbed =
+		deps.spawnEmbed ?? ((args: readonly string[]) => void spawnDetachedQmd(buildQmdCommand(resolveQmdEntry(), args), "om-mcp"));
 
 	// `update` indexes the text and is what makes the note retrievable at all, so
 	// it is synchronous: reporting "recorded" before that is a lie the caller
@@ -170,10 +179,7 @@ export function reindexSync(indexName: string | null): boolean {
 	// of that group. Waiting on a local model run for ordering that corrects
 	// itself moments later buys nothing: measured, it was most of the write.
 	try {
-		const entry = resolveQmdEntry();
-		const args = indexName ? ["--index", indexName, "embed"] : ["embed"];
-		const { cmd, args: argv, shell } = buildQmdCommand(entry, args);
-		spawn(cmd, [...argv], { shell, detached: true, stdio: "ignore" }).unref();
+		spawnEmbed(qmdArgs("embed"));
 	} catch {
 		/* ranking quality is best-effort; retrieval already works without it */
 	}
@@ -201,10 +207,7 @@ const auditField = (s: string): string =>
 function promotedFacet(p: PromotedResolution): string {
 	switch (p.status) {
 		case "served":
-			// A block is addressed `#^id` and a heading `#Text`. Assuming the block
-			// form handed a heading promotion back as `Note.md#^Some Heading`, which
-			// is not a reference the caller can paste anywhere.
-			return `promoted text from ${p.note}#${p.kind === "block" ? "^" : ""}${p.anchor}${
+			return `promoted text from ${formatPromotedRef(p)}${
 				p.truncated ? " (TRUNCATED to the served cap)" : ""
 			}`;
 		case "no-anchor":
@@ -283,7 +286,7 @@ export function createHandlers(deps: ServerDeps): Handlers {
 		if (!query.trim()) return "(search needs a query)";
 		const limit = Number(args.limit ?? 5);
 		const allowed = allowedSearchPaths(ctx.vaultRoot, policy);
-		const r = await qmdSearch(qmd(), allowed, query, limit);
+		const r = await qmdSearch(qmd(), allowed, query, limit, vaultLifecycleReader(ctx.vaultRoot));
 		audit("search", { query, withheld: r.withheld, total: r.total, bytes: r.text.length });
 		return r.text;
 	}
@@ -520,25 +523,100 @@ export function createHandlers(deps: ServerDeps): Handlers {
 
 		const digests = digestsFrom(storeFresh());
 
+		// Resolved BEFORE the duplicate check, because a correction is by nature a
+		// near-copy of what it corrects: same subject, one value or one cause
+		// changed. A check that ran first asked "is this a restatement?" of a
+		// memory the caller had already named as replaced, then told the caller to
+		// pass supersedes — which they had. The named targets drop out of the
+		// comparison; every OTHER memory stays in it, so a correction that also
+		// duplicates a third note is still refused, which is the check working.
+		//
+		// Only what recall serves this caller is marked or named (#364, #375). A
+		// memory scoped to another project, or one recall already withholds, is
+		// never marked and never named: naming its file would show this caller a
+		// memory recall never would. Nor is it counted: a count would say whether
+		// another project holds that title, so a claim with no match in reach is
+		// simply not matched, which is the truth from where the caller stands.
+		// The near-duplicate refusal below is the one accepted exception: it says
+		// that near-identical content exists where the new memory would be read,
+		// without naming it, because keeping a correction intact outweighs that
+		// hint (#375). It is audited.
+		// Building `served` itself needs every memory, since a stale copy's
+		// replacement may be out of reach.
+		const served = servedAfterSupersession(
+			digests.map((d) => ({ rel: d.rel, full: d.full, title: d.title, body: d.body, facets: d })),
+			who,
+		);
+		const inReach = digests.filter((d) => served.has(d.rel));
+		const supers = resolveSupersedes(args.supersedes, inReach);
+		const superseded = new Set(supers.matched.map((m) => m.rel));
+
 		// Near-duplicate suppression, facet-gated so two projects can each hold
-		// their own copy of the same lesson.
+		// their own copy of the same lesson. A duplicate is judged by where the
+		// NEW memory would be read, so it is compared against every memory that
+		// shares a facet with it, in the caller's reach or not (#375): otherwise
+		// a caller could file a second copy into a project it can't see, or
+		// restate a claim whose correction it can't see and undo that correction.
+		// Reach decides only what the refusal may name.
 		if (args.force !== true) {
-			const { duplicates } = findSimilar(v.value, digests);
-			if (duplicates.length) {
-				const d = duplicates[0]!;
+			const { duplicates } = findSimilar(
+				v.value,
+				digests.filter((d) => !superseded.has(d.rel)),
+			);
+			const nameable = duplicates.find((dup) => served.has(dup.entry.rel));
+			const unseen = duplicates.some((dup) => !served.has(dup.entry.rel));
+			// When the caller DID pass supersedes and NONE of them resolved,
+			// repeating "pass supersedes" is an instruction they already followed
+			// and cannot follow successfully — the title they named does not exist.
+			// Say which ones did not resolve, and point at the exact-match rule,
+			// instead of sending them round the loop a second time.
+			const unresolved =
+				supers.unmatched.length && supers.matched.length === 0
+					? [
+							"",
+							`Supersedes did not match any memory: ${supers.unmatched.join(", ")}.`,
+							"Titles are matched exactly, case-insensitively — check the spelling against a recall result.",
+						]
+					: [];
+			if (duplicates.length && nameable === undefined) {
+				audit("refused", { tool: "remember", reason: "near-duplicate out of reach" });
+				return [
+					"Not recorded: a near-identical memory already exists where this one would be read,",
+					"outside what recall serves you, so it isn't named here.",
+					"If this genuinely differs, pass force: true.",
+					...unresolved,
+				].join("\n");
+			}
+			if (nameable !== undefined) {
+				const d = nameable;
+				// If at least one title DID match, keep the original "pass supersedes"
+				// advice for the colliding memory — a typo among several targets must
+				// not hide the hint that still applies to the collision.
+				const advice = unresolved.length
+					? ["If this genuinely differs, pass force: true.", ...unresolved]
+					: [
+							"If this genuinely differs, pass force: true. If it CORRECTS that memory,",
+							"pass supersedes: [\"<its exact title>\"] instead — the old one is kept and back-linked.",
+						];
 				return [
 					`Not recorded: a near-identical memory already exists (${Math.round(d.score * 100)}% similar).`,
 					`  ${d.entry.title}`,
 					`  ${d.entry.rel}`,
+					// Said, so that following the advice above doesn't run into a
+					// second refusal the caller was never told about.
+					...(unseen ? ["Another near-identical memory, outside what recall serves you, also matches."] : []),
 					"",
-					"If this genuinely differs, pass force: true. If it CORRECTS that memory,",
-					"pass supersedes: [\"<its exact title>\"] instead — the old one is kept and back-linked.",
+					...advice,
 				].join("\n");
 			}
 		}
 
 		const { resolved, dropped } = resolveLinks(args.links, resolvable);
-		const supers = resolveSupersedes(args.supersedes, digests);
+		// A match the server may not modify (a hand-filed memory) is shown apart,
+		// so a preview never promises a mark the write will refuse.
+		const markable = supers.matched.filter((d) => isServerOwned(d.source));
+		const unmarkable = supers.matched.filter((d) => !isServerOwned(d.source));
+		const named = (m: { title: string; rel: string }) => `${m.title} (${m.rel})`;
 
 		if (args.dry_run === true) {
 			return [
@@ -547,6 +625,8 @@ export function createHandlers(deps: ServerDeps): Handlers {
 				renderMemory(v.value, resolved),
 				...(dropped.length ? ["", `Links dropped as unresolvable: ${dropped.join(", ")}`] : []),
 				...(unlinked.length ? [`Dangling wikilinks were unlinked: ${unlinked.join(", ")}`] : []),
+				...(markable.length ? [`Would supersede: ${markable.map(named).join("; ")}`] : []),
+				...(unmarkable.length ? [`Matched but would not be marked (not written by this server): ${unmarkable.map(named).join("; ")}`] : []),
 				...(supers.unmatched.length ? [`Supersedes not matched: ${supers.unmatched.join(", ")}`] : []),
 				...(v.warnings.length ? ["", "Warnings:", ...v.warnings.map((w) => `- ${w}`)] : []),
 			].join("\n");
@@ -558,22 +638,35 @@ export function createHandlers(deps: ServerDeps): Handlers {
 		// previous parse of a path a collision loop just reused.
 		memoryIndex.invalidate(written.rel);
 
+		// The file, not just the title: a title can name several memories (#364),
+		// and every one in reach is marked, so a caller who meant one of two that
+		// share a title by coincidence sees both, rather than one being retired
+		// silently. A match the server may not modify is named with its reason.
 		const retired: string[] = [];
+		const notMarked: string[] = [];
 		for (const m of supers.matched) {
-			if (markSuperseded(ctx.vaultRoot, m.rel, v.value.title).ok) {
-				retired.push(m.title);
+			const r = markSuperseded(ctx.vaultRoot, m.rel, v.value.title);
+			if (r.ok) {
+				retired.push(named(m));
 				// Rewritten in place, and the new frontmatter is what makes it sink.
 				memoryIndex.invalidate(m.rel);
-			}
+			} else notMarked.push(`${m.title}: ${r.reason}`);
 		}
 
 		const indexed = reindex();
-		audit("remember", { rel: written.rel, scope: v.value.scope, projects: v.value.projects, indexed });
+		audit("remember", {
+			rel: written.rel,
+			scope: v.value.scope,
+			projects: v.value.projects,
+			indexed,
+			...(notMarked.length ? { not_marked: notMarked.length } : {}),
+		});
 
 		return [
 			`Recorded: ${written.rel}`,
 			`Scope: ${v.value.scope}${v.value.projects.length ? ` → ${v.value.projects.join(", ")}` : ""}`,
 			...(retired.length ? [`Superseded: ${retired.join("; ")} (kept and back-linked)`] : []),
+			...(notMarked.length ? [`Matched but not marked: ${notMarked.join("; ")}`] : []),
 			...(supers.unmatched.length ? [`Supersedes NOT matched: ${supers.unmatched.join(", ")}`] : []),
 			...(dropped.length ? [`Links dropped as unresolvable: ${dropped.join(", ")}`] : []),
 			...(unlinked.length ? [`Dangling wikilinks were unlinked: ${unlinked.join(", ")}`] : []),

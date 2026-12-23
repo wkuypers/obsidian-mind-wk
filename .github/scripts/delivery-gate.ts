@@ -39,7 +39,7 @@
  * Run it by hand on any Claude Code version before it is recommended, with a
  * logged-in `claude`:
  *
- *   node --experimental-strip-types .github/scripts/delivery-gate.ts [--trusted-dir <dir>] [--file-issue] [--model opus] [--claude <bin>]
+ *   node --experimental-strip-types .github/scripts/delivery-gate.ts [--trusted-dir <dir>] [--file-issue] [--hooks-only] [--model <full model id>] [--claude <bin>]
  *
  * `--trusted-dir` loads the mod the way a user gets it: found in the vault's
  * `.claude/skills/` after the workspace-trust prompt, which a headless session
@@ -49,6 +49,10 @@
  * the mod is loaded with `--plugin-dir` from a temp-folder vault.
  *
  * `--file-issue` opens a GitHub issue (with `gh`) when a checkpoint fails.
+ *
+ * `--hooks-only` runs only the sessions without the mod (the settings hooks
+ * alone), for a change that touches the hook path and not the mod's (#340).
+ * It cannot be combined with `--self-test`, which only runs the mod.
  *
  * `--self-test` runs two broken copies of the mod instead: one cuts its
  * context to 2,000 characters everywhere, one delivers it whole only at
@@ -71,6 +75,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { parseHookContext } from "../../.claude/scripts/lib/hook-io.ts";
 import { isMainModule } from "../../.claude/scripts/lib/main-guard.ts";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -84,6 +89,12 @@ const FIXTURE_MIN_CHARS = Math.round(HOOK_CAP_CHARS * 1.2);
 const SESSION_BUDGET_USD = "5";
 /** How long one turn may take before the session is abandoned. */
 const TURN_TIMEOUT_MS = 5 * 60_000;
+/**
+ * The model the gate asks for when `--model` isn't given: a full id, because a
+ * bare alias is not honoured for every model and can silently run another
+ * (#346). Update it when a newer model ships.
+ */
+export const DEFAULT_MODEL = "claude-opus-5-5";
 
 /** What a checkpoint's answer must contain: the context's last line, and the middle marker when the context carries one. */
 export type Expected = { readonly line: string; readonly marker: string | null };
@@ -273,6 +284,7 @@ type StreamEvent = {
 	tool_use_result?: { content?: unknown; totalToolUseCount?: number; agentType?: string };
 	is_error?: boolean;
 	result?: string;
+	model?: string;
 };
 
 const textOf = (content: unknown): string =>
@@ -289,6 +301,42 @@ export function subagentReport(handedBack: string): string {
 	const body = handedBack.slice(start + "The report follows:".length);
 	const end = body.search(/\nagentId:/);
 	return (end < 0 ? body : body.slice(0, end)).trim();
+}
+
+/**
+ * The models a session's stream says ran: the `model` of each `system`/`init`
+ * event, once each, in order. Read so the gate can say what actually answered:
+ * a bare alias is not honoured for every model, and a mismatch would judge
+ * delivery on one model while the run is labelled with another (#346).
+ */
+export function modelsRan(streamJson: string): string[] {
+	const seen: string[] = [];
+	for (const line of streamJson.split("\n")) {
+		let event: StreamEvent;
+		try {
+			event = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (event.type === "system" && event.subtype === "init" && typeof event.model === "string" && !seen.includes(event.model)) {
+			seen.push(event.model);
+		}
+	}
+	return seen;
+}
+
+/** Whether every session reported running the model asked for. */
+export function ranAsAsked(asked: string, ran: readonly string[]): boolean {
+	return ran.length > 0 && ran.every((m) => m === asked);
+}
+
+/** The line that says which model answered, and flags one that isn't the model asked for. */
+export function modelNote(asked: string, ran: readonly string[]): string {
+	if (ran.length === 0) return `Could not tell which model answered (asked for ${asked}).`;
+	const other = ran.filter((m) => m !== asked);
+	return other.length === 0
+		? `Model that answered: ${asked}.`
+		: `⚠️  Asked for ${asked}, but the sessions ran ${ran.join(", ")}: these verdicts are for ${other.join(", ")}.`;
 }
 
 /** Split a stream-json transcript into turns, one per `result` event. Events before the first result belong to the first turn. */
@@ -612,7 +660,10 @@ export function contextOf(vault: string, deliver: boolean, source: "startup" | "
 		},
 	);
 	if (run.status !== 0) throw new Error(`session-start.ts failed: ${run.stderr}`);
-	return run.stdout;
+	if (deliver) return run.stdout;
+	// The hook path prints one JSON envelope (#340): the context is its
+	// additionalContext, which is what reaches the model.
+	return parseHookContext(run.stdout, "SessionStart");
 }
 
 /** What a context makes a checkpoint expect: its last line, and the marker if the context carries it. */
@@ -751,7 +802,11 @@ function session(
 }
 
 /** One fresh fixture per session, checked before any turn is spent on it. */
-async function runSession(steps: readonly Step[], breakage: Breakage, options: SessionOptions): Promise<Verdict[]> {
+async function runSession(
+	steps: readonly Step[],
+	breakage: Breakage,
+	options: SessionOptions,
+): Promise<{ verdicts: Verdict[]; models: string[] }> {
 	const marker = newMarker();
 	const vault = buildFixture(breakage, { marker, trustedDir: options.trustedDir, withMod: options.withMod });
 	try {
@@ -776,12 +831,13 @@ async function runSession(steps: readonly Step[], breakage: Breakage, options: S
 			expectedByStep[index] = expectFor(step);
 		});
 		// Steps never sent (the session stopped early) are INVALID whatever their expectation.
-		return judge(
+		const verdicts = judge(
 			steps,
 			parseTurns(transcript),
 			steps.map((_, i) => expectedByStep[i] ?? ""),
 			{ withMod: options.withMod, ending },
 		);
+		return { verdicts, models: modelsRan(transcript) };
 	} finally {
 		removeFixture(vault);
 	}
@@ -792,6 +848,13 @@ const print = (label: string, verdicts: readonly Verdict[]) => {
 		console.log(`${v.outcome.padEnd(7)} ${v.checkpoint}${label}${v.why ? ` (${v.why})` : ""}\n        expected: ${v.expected}\n        answered: ${v.answer}`);
 	}
 };
+
+/** Why these flags cannot run together, or null when they can. */
+export function flagConflict(argv: readonly string[]): string | null {
+	return argv.includes("--self-test") && argv.includes("--hooks-only")
+		? "--self-test breaks the mod, and --hooks-only runs no session with the mod: drop one of them."
+		: null;
+}
 
 /** The self-test's expectation: every checkpoint fails, except the startup-only copy's own startup, its positive control. */
 export function selfTestOutcome(runs: ReadonlyArray<{ readonly breakage: Breakage; readonly verdicts: readonly Verdict[] }>): {
@@ -838,35 +901,49 @@ async function main(): Promise<void> {
 		const i = argv.indexOf(name);
 		return i >= 0 && argv[i + 1] ? argv[i + 1] : undefined;
 	};
+	const conflict = flagConflict(argv);
+	if (conflict) {
+		console.error(conflict);
+		process.exit(2);
+	}
 	const selfTest = argv.includes("--self-test");
+	const hooksOnly = argv.includes("--hooks-only");
 	const trustedDir = flag("--trusted-dir");
-	const base = { claude: flag("--claude") ?? "claude", model: flag("--model") ?? "opus", ...(trustedDir ? { trustedDir: resolve(trustedDir) } : {}) };
+	const base = { claude: flag("--claude") ?? "claude", model: flag("--model") ?? DEFAULT_MODEL, ...(trustedDir ? { trustedDir: resolve(trustedDir) } : {}) };
 	const version = spawnSync(base.claude, ["--version"], { encoding: "utf8" }).stdout?.trim() || "unknown version";
 	process.on("SIGINT", () => {
 		for (const vault of [...fixtures.keys()]) removeFixture(vault);
 		process.exit(130);
 	});
+	const modelsSeen = new Set<string>();
+	const run = async (steps: readonly Step[], breakage: Breakage, withMod: boolean): Promise<Verdict[]> => {
+		const r = await runSession(steps, breakage, { ...base, withMod });
+		for (const model of r.models) modelsSeen.add(model);
+		return r.verdicts;
+	};
 	const loading = trustedDir ? `found in the trusted folder ${resolve(trustedDir)}` : "loaded with --plugin-dir";
-	console.log(`Delivery gate · ${version} · ${base.model} · the mod ${loading}${selfTest ? " · SELF-TEST" : ""}\n`);
+	console.log(`Delivery gate · ${version} · ${base.model} · ${hooksOnly ? "settings hooks only" : `the mod ${loading}`}${selfTest ? " · SELF-TEST" : ""}\n`);
 
 	if (selfTest) {
 		const runs: Array<{ breakage: Breakage; verdicts: Verdict[] }> = [];
 		for (const breakage of ["cut", "startup-only"] as const) {
 			const verdicts: Verdict[] = [];
-			for (const steps of plan(true)) verdicts.push(...(await runSession(steps, breakage, { ...base, withMod: true })));
+			for (const steps of plan(true)) verdicts.push(...(await run(steps, breakage, true)));
 			print(` [${breakage}]`, verdicts);
 			runs.push({ breakage, verdicts });
 		}
 		const { exitCode, message } = selfTestOutcome(runs);
 		console.log(`\n${message}`);
-		process.exitCode = exitCode;
+		console.log(modelNote(base.model, [...modelsSeen]));
+		process.exitCode = ranAsAsked(base.model, [...modelsSeen]) ? exitCode : 2;
 		return;
 	}
 
 	const verdicts: Verdict[] = [];
-	for (const steps of plan(true)) verdicts.push(...(await runSession(steps, "none", { ...base, withMod: true })));
-	for (const steps of plan(false)) verdicts.push(...(await runSession(steps, "none", { ...base, withMod: false })));
+	if (!hooksOnly) for (const steps of plan(true)) verdicts.push(...(await run(steps, "none", true)));
+	for (const steps of plan(false)) verdicts.push(...(await run(steps, "none", false)));
 	print("", verdicts);
+	console.log(`\n${modelNote(base.model, [...modelsSeen])}`);
 	const invalid = verdicts.filter((v) => v.outcome === "INVALID").length;
 	const failed = verdicts.filter((v) => v.outcome === "FAIL").length;
 	if (invalid > 0) console.log(`\n${invalid} checkpoint(s) could not be judged.`);
@@ -882,7 +959,8 @@ async function main(): Promise<void> {
 		console.log(filed.status === 0 ? `\nFiled: ${filed.stdout.trim()}` : `\nCould not file the issue: ${filed.stderr.trim()}`);
 	}
 	// A FAIL needs nothing else to be judged: it wins over an INVALID elsewhere.
-	process.exitCode = failed > 0 ? 1 : invalid > 0 ? 2 : 0;
+	// A run that can't show it ran the model asked for can't be judged either (#346).
+	process.exitCode = failed > 0 ? 1 : invalid > 0 || !ranAsAsked(base.model, [...modelsSeen]) ? 2 : 0;
 }
 
 if (isMainModule(import.meta.url)) {

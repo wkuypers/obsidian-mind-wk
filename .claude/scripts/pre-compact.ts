@@ -20,12 +20,17 @@ import { dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { debug, readStdinJson } from "./lib/hook-io.ts";
 import { isMainModule } from "./lib/main-guard.ts";
-import { triggerDebouncedRefresh } from "./lib/qmd-refresh.ts";
+import { sentinelPathFrom, triggerDebouncedRefresh } from "./lib/qmd-refresh.ts";
 import { resolveProjectDir } from "./lib/project-dir.ts";
+import { reinjectSession, storeReinject } from "./lib/reinject.ts";
+import { sessionStartContext } from "./lib/session-start-run.ts";
+import { HANDOFF_DIR } from "./lib/stop-handoff.ts";
 
 type HookInput = {
 	readonly transcript_path?: unknown;
 	readonly trigger?: unknown;
+	readonly hook_event_name?: unknown;
+	readonly session_id?: unknown;
 };
 
 const BACKUP_RETAIN = 30;
@@ -73,15 +78,38 @@ if (isMainModule(import.meta.url)) {
 	{
 		const scriptDir = dirname(fileURLToPath(import.meta.url));
 		triggerDebouncedRefresh({
-			sentinelPath:
-				process.env["QMD_REFRESH_SENTINEL"] ??
-				join(scriptDir, ".qmd-refresh-sentinel"),
+			sentinelPath: sentinelPathFrom(process.env, scriptDir),
 			workerPath: resolvePath(scriptDir, "qmd-refresh-run.ts"),
 			debounceMs: 30_000,
 			logPrefix: "pre-compact",
 		});
 	}
 
+	// The backup first: it is this hook's own job, and the re-injection below
+	// can take most of Gemini's PreCompress budget. Best effort, so a backup
+	// that throws never costs the re-injection.
+	try {
+		backupTranscript(input);
+	} catch (err) {
+		debug(`pre-compact: backup failed: ${(err as Error).message}`);
+	}
+
+	// Gemini fires no SessionStart after compressing, so store the context for
+	// the next BeforeAgent to re-inject (lib/reinject.ts, #357).
+	const reinjectFor = reinjectSession(input);
+	if (reinjectFor !== null) {
+		const context = sessionStartContext();
+		try {
+			storeReinject(HANDOFF_DIR, reinjectFor, context);
+		} catch (err) {
+			debug(`pre-compact: could not store the re-injection: ${(err as Error).message}`);
+		}
+	}
+	process.exit(0);
+}
+
+/** Copy the transcript into thinking/session-logs and prune old copies. Best effort. */
+function backupTranscript(input: HookInput): void {
 	const transcriptPath =
 		typeof input.transcript_path === "string" ? input.transcript_path : "";
 	const trigger =
@@ -89,7 +117,7 @@ if (isMainModule(import.meta.url)) {
 
 	if (!transcriptPath) {
 		debug("pre-compact: no transcript_path in input");
-		process.exit(0);
+		return;
 	}
 
 	const projectDir = resolveProjectDir(process.cwd());
@@ -114,9 +142,8 @@ if (isMainModule(import.meta.url)) {
 		} else {
 			debug(`pre-compact: copy failed: ${(err as Error).message}`);
 		}
-		process.exit(0);
+		return;
 	}
 
 	pruneBackups(backupDir, BACKUP_RETAIN);
-	process.exit(0);
 }

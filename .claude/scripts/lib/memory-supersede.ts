@@ -26,8 +26,9 @@
  *      reorders. The blast radius of a bug here is one extra line.
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { rewriteIfUnchanged } from "./atomic-write.ts";
 
 import { MEMORY_SOURCE } from "./memory-write.ts";
 
@@ -110,26 +111,38 @@ function frontmatterScalar(md: string, key: string): string | null {
  */
 export function markSuperseded(vaultRoot: string, rel: string, supersedingTitle: string): SupersedeResult {
 	const full = join(vaultRoot, rel);
-	let md: string;
+	let reason = "";
 	try {
-		md = readFileSync(full, "utf8");
-	} catch {
-		return { ok: false, reason: `cannot read ${rel}` };
+		const outcome = rewriteIfUnchanged(full, (current) => {
+			// Re-checked on every attempt: the file may have been replaced between
+			// our read and our write, and a note we no longer own is never touched.
+			if (frontmatterScalar(current, "source") !== OWNED_BY_SERVER) {
+				throw new SupersedeRefused(
+					`refusing to modify ${rel}: not an agent-written memory (source is not ${OWNED_BY_SERVER})`,
+				);
+			}
+			const result = addToFrontmatterList(current, "superseded_by", supersedingTitle);
+			reason = result.reason;
+			return result.changed ? result.text : null;
+		});
+		if (outcome === "contended") {
+			return {
+				ok: false,
+				reason: `could not mark ${rel} superseded: contended, it kept changing or another writer held it`,
+			};
+		}
+		return { ok: true, changed: outcome === "written", reason };
+	} catch (err) {
+		if (err instanceof SupersedeRefused) return { ok: false, reason: err.message };
+		// The read and the rename both land here, so name which failure it was.
+		// The code, not the message: the message carries the vault's absolute path.
+		const code = (err as NodeJS.ErrnoException).code ?? (err as Error).name;
+		return { ok: false, reason: `cannot read or rewrite ${rel}: ${code}` };
 	}
-
-	if (frontmatterScalar(md, "source") !== OWNED_BY_SERVER) {
-		return {
-			ok: false,
-			reason: `refusing to modify ${rel}: not an agent-written memory (source is not ${OWNED_BY_SERVER})`,
-		};
-	}
-
-	const result = addToFrontmatterList(md, "superseded_by", supersedingTitle);
-	if (!result.changed) return { ok: true, changed: false, reason: result.reason };
-
-	writeFileSync(full, result.text, "utf8");
-	return { ok: true, changed: true, reason: result.reason };
 }
+
+/** A refusal surfaced from inside the guarded rewrite. Never a write. */
+class SupersedeRefused extends Error {}
 
 /**
  * Resolve the memories a capture claims to supersede.
@@ -143,14 +156,46 @@ export function resolveSupersedes<T extends Titled>(
 	claims: unknown,
 	existing: readonly T[],
 ): { matched: T[]; unmatched: string[] } {
-	const matched: T[] = [];
-	const unmatched: string[] = [];
-	for (const claim of Array.isArray(claims) ? claims : []) {
-		const needle = String(claim ?? "").trim().toLowerCase();
-		if (!needle) continue;
-		const hit = existing.find((e) => String(e.title ?? "").trim().toLowerCase() === needle);
-		if (hit) matched.push(hit);
-		else unmatched.push(String(claim));
+	// Every memory a claim's title names, not the first: see supersedeResolver.
+	return supersedeResolver(existing)(claims);
+}
+
+/**
+ * `resolveSupersedes` with the title index built once, for a caller resolving
+ * every memory's claims against one corpus: per call, each claim would
+ * otherwise normalise every title in it again.
+ *
+ * Every memory carrying the title, not the first (#364): a correction that
+ * keeps its title is the normal path, so a title can name several, and the
+ * first in listing order is an accident of the listing.
+ */
+export function supersedeResolver<T extends Titled>(
+	existing: readonly T[],
+): (claims: unknown) => { matched: T[]; unmatched: string[] } {
+	const byTitle = new Map<string, T[]>();
+	for (const e of existing) {
+		const key = titleKey(e.title);
+		const group = byTitle.get(key);
+		if (group) group.push(e);
+		else byTitle.set(key, [e]);
 	}
-	return { matched, unmatched };
+	return (claims) => {
+		const matched = new Set<T>();
+		const unmatched: string[] = [];
+		for (const claim of Array.isArray(claims) ? claims : []) {
+			const key = titleKey(claim);
+			if (!key) continue;
+			const hits = byTitle.get(key) ?? [];
+			for (const hit of hits) matched.add(hit);
+			if (hits.length === 0) unmatched.push(String(claim));
+		}
+		return { matched: [...matched], unmatched };
+	};
+}
+
+const titleKey = (s: unknown): string => String(s ?? "").trim().toLowerCase();
+
+/** Whether a memory with this `source` is one `markSuperseded` may modify. */
+export function isServerOwned(source: unknown): boolean {
+	return source === OWNED_BY_SERVER;
 }
