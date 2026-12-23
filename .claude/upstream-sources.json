@@ -20,9 +20,9 @@
         "date": "2026-10-28"
       },
       "reviewed": {
-        "commit": "7f4ddfdafa4e4652b01209f1847c3a3fc7d07754",
-        "date": "2026-11-24",
-        "note": "v0.20.0 plus Unreleased (7f4ddfd). Nothing adapted: the adapted commands changed only by an author-credit footer (the fork's Adapts headers and .claude/licenses/obsidian-second-brain.md already carry the credit and the MIT notice; the footer's contact and consulting links are not license terms), checkin.py by an SPDX header, research.md by an opt-in Keenable web source (om-research queries scholarly databases only). Context: SKILL.md drops the curl-to-shell bootstrap; ai-first-rules.md makes a speculation source a proposal at compile time, which every om-* write already is, since nothing is written without approval."
+        "commit": "418fdb63c2145588f0b1d842d69a22fff1187a37",
+        "date": "2026-12-23",
+        "note": "v0.23.0 plus later commits (418fdb6). Adapted: a trailing comment on a note's freshness-window is no longer read as part of the value (stale-stamps.ts); om-freshness was already written from 65e5233, so its month-name dates were in. pinned stays: the other commands were not rewritten. Not adapted: Russian triggers and the credit footer, the size limit on reading index.md (no such step here), checkpoints around reconcile and its report-only mode (om-contradictions corrects nothing and writes only to syntheses/), Keenable context and Perplexity's Agent API (om-research queries scholarly databases only), the FRESH-3 pointer shapes (rule not ported). New commands seen, not adapted: correct, undo, upgrade and workflow."
       },
       "adaptations": [
         {
@@ -182,9 +182,9 @@
         "date": "2026-11-15"
       },
       "reviewed": {
-        "commit": "d9bae997e793a015ed38bb1605be9eb58c00284f",
-        "date": "2026-11-24",
-        "note": "Head of main (d9bae99). Adapted: the outline agent's two-level search plan, the literature-review rater's caps, the side-by-side comparison in both orders. Not adapted: the citation quota, the refinement prompt's rule never to state a limitation, the 'gain covers drop' acceptance rule, plotting, LaTeX templates and the PDF formatting review. Watched for later: P0/P1 citation priorities (citation_f1.py) and fuzzy title matching against a database (scholar_utils.py)."
+        "commit": "93a0d18f4d099aacf786c329e274f2c50777243f",
+        "date": "2026-12-23",
+        "note": "Head of main (93a0d18). Nothing adapted: the two context files only stop printing the Semantic Scholar API key. Still watched for later: P0/P1 citation priorities (citation_f1.py) and fuzzy title matching against a database (scholar_utils.py)."
       },
       "adaptations": [
         {
@@ -259,9 +259,9 @@
         "date": "2026-11-23"
       },
       "reviewed": {
-        "commit": "9d39a2f86d55e264f69dfeff2365f27fad3c1144",
-        "date": "2026-11-24",
-        "note": "Head of main (9d39a2f). Adapted into om-research: the plan of sub-queries grounded in a first search, with the original query kept; one search per sub-query, concurrent, a source seen once processed once; the curator's criteria and its leaning toward keeping; findings tied to their source with follow-up questions; the breadth-by-depth deep mode (breadth halved, floor of two, stop on an empty level), opt-in and two levels at most; every claim cited, nothing cited outside the sources gathered. Not adapted: web retrievers and scraping (om-research queries scholarly databases only), embedding compression, the priority given to statistics, the long-form report with an opinion of its own, MCP retrievers, image generation, publishing formats, and the multi-agent variant's human plan review and reviewer loop."
+        "commit": "972de01cdb27dd5008f165d54cf813189b2a2d2e",
+        "date": "2026-12-23",
+        "note": "v3.8.1 plus later commits (972de01). Nothing adapted: the limits on sub-queries and curated sources, the removal of duplicate queries and the stop on empty branches are already rules of om-research (three to five sub-questions, about ten references each, no overlap); the rest concerns its code (MCP planning, vector stores, concurrency, Granite prompts, scraped pages)."
       },
       "adaptations": [
         {

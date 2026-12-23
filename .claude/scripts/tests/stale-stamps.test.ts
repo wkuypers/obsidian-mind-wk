@@ -143,6 +143,15 @@ describe("the window", () => {
 		assert.equal(parseWindow(undefined, 90), 90);
 	});
 
+	test("a trailing comment on the window is not part of it", () => {
+		for (const w of ["400d  # slow fact", "400 # slow fact", '"400d" # slow fact', "'400d' # slow fact"]) {
+			assert.equal(parseWindow(w, 90), 400, w);
+			assert.deepEqual(find(`---\nfreshness-window: ${w}\n---\nHas 4 (as of 2026-01-10).\n`), [], w);
+		}
+		assert.equal(parseWindow("400d#x", 90), 90);
+		assert.equal(parseWindow("# 400d", 90), 90);
+	});
+
 	test("the manifest key sets the vault's window; a missing or broken manifest falls back", () => {
 		assert.equal(parseFreshnessWindow('{"freshness_window_days": 30}'), 30);
 		assert.equal(parseFreshnessWindow("{}"), FRESHNESS_WINDOW_DAYS);

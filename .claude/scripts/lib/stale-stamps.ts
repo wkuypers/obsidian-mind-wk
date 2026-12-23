@@ -91,13 +91,15 @@ export function hasDate(text: string): boolean {
 /**
  * A window in days from `90`, `"90"` or `"90d"`; `fallback` for anything else,
  * including zero and negatives (a window of zero would flag every stamp).
+ * A trailing YAML comment is allowed (`365d  # slow fact`): the frontmatter
+ * reader leaves it in the value, quotes included.
  */
 export function parseWindow(value: unknown, fallback: number): number {
 	if (typeof value === "number") return Number.isInteger(value) && value > 0 ? value : fallback;
 	if (typeof value !== "string") return fallback;
-	const m = value.trim().toLowerCase().match(/^(\d+)\s*d?$/);
+	const m = value.trim().match(/^(["']?)(\d+)\s*d?\1(?:\s+#.*)?$/i);
 	if (!m) return fallback;
-	const n = Number(m[1]);
+	const n = Number(m[2]);
 	return n > 0 ? n : fallback;
 }
 
